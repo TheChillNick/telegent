@@ -17,6 +17,8 @@ from pyrogram.handlers import RawUpdateHandler
 from pyrogram.raw import functions, types
 
 from telegent.ai.live_session import GeminiLiveSession
+from telegent.ai.local.bridge import BridgeClient
+from telegent.ai.local.session import LocalVoiceSession
 from telegent.ai.tools.builtin import default_tools
 from telegent.ai.tools.kai import KaiTools
 from telegent.ai.tools.registry import ToolRegistry
@@ -97,7 +99,8 @@ class TelegentApp:
             workdir=str(self.settings.session_workdir),
         )
         self.ntg = ntgcalls.NTgCalls()
-        self.gemini_client = genai.Client(api_key=self.settings.gemini_api_key)
+        if self.settings.voice_backend == "gemini":
+            self.gemini_client = genai.Client(api_key=self.settings.gemini_api_key)
         self.signaling = SignalingService(self.app, self.loop, self._log)
 
         self._setup_ntg_callbacks()
@@ -110,7 +113,7 @@ class TelegentApp:
         self._log.info(
             "Telegent aktif. Menunggu panggilan (maks %d bersamaan, model=%s).",
             self.settings.max_concurrent_calls,
-            self.settings.gemini_model,
+            self.settings.gemini_model if self.settings.voice_backend == "gemini" else "local+claude-code",
         )
 
         try:
@@ -249,7 +252,33 @@ class TelegentApp:
         return None
 
     # ---------------------------------------------------------------- gemini
+    def _local_factory(self, user_id: int, log):
+        """Own speech models and Claude Code behind the loopback bridge; no audio leaves the server."""
+        settings = self.settings
+
+        def hangup() -> None:
+            session = self.sessions.get(user_id)
+            if session is not None:
+                session.schedule_hangup(min_wait=2.0)
+
+        @asynccontextmanager
+        async def factory() -> AsyncIterator[LocalVoiceSession]:
+            current = self.sessions.get(user_id)
+            live = LocalVoiceSession(
+                BridgeClient(settings.voice_bridge_base, settings.voice_bridge_token),
+                user_id=user_id, call_id=current.call_id if current is not None else 0,
+                logger=log, hangup=hangup, barge_in=settings.voice_barge_in,
+            )
+            try:
+                yield live
+            finally:
+                await live.close()
+
+        return factory
+
     def _live_factory(self, user_id: int, log):
+        if self.settings.voice_backend == "local":
+            return self._local_factory(user_id, log)
         settings = self.settings
         tools_decl = self.tools.declarations()
 
@@ -593,7 +622,7 @@ class TelegentApp:
 
             if session._closing:
                 return
-            log.info("Media P2P terhubung; membuka sesi Gemini.")
+            log.info("Media P2P terhubung; membuka sesi suara (%s).", self.settings.voice_backend)
             session.start()
             self._outcome(session, "answered")
         except Exception as exc:  # noqa: BLE001

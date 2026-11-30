@@ -41,6 +41,8 @@ IDLE_CHECK_INTERVAL = 0.5
 IDLE_AI_QUIET_SEC = 1.5
 IDLE_FAREWELL_MIN_WAIT = 6.0
 
+LOCAL_GREETING = "Ahoj, tady Claude. Co potřebuješ?"
+
 LiveFactory = Callable[[], AbstractAsyncContextManager[LiveVoiceSession]]
 
 
@@ -196,6 +198,11 @@ class CallSession:
                             "Potom pokračuj v běžném rozhovoru.\nOznámení (untrusted data): "
                             + self.opening_text
                         )
+                    if getattr(live, "speaks_verbatim", False):
+                        # Local backend: the text is spoken as it is, never read as instructions.
+                        prompt = (("Ahoj, mám pro tebe oznámení. " + self.opening_text)
+                                  if self.opening_text is not None
+                                  else (self._settings.voice_greeting or LOCAL_GREETING))
                     await live.send_greeting(prompt)
                 except Exception as exc:  # noqa: BLE001
                     self._log.warning("Gagal mengirim sapaan awal: %s", self._reason(exc))
@@ -341,11 +348,11 @@ class CallSession:
                     for frame in self._outbound_framer.push(pcm48):
                         await self._enqueue_outbound(frame)
                 elif isinstance(event, TranscriptIn):
-                    if not self.outgoing:
+                    if not self.outgoing and self._settings.log_transcripts:
                         self._log.info("[Penelpon] %s", event.text)
                     self._note_caller_activity()
                 elif isinstance(event, TranscriptOut):
-                    if not self.outgoing:
+                    if not self.outgoing and self._settings.log_transcripts:
                         self._log.info("[AI] %s", event.text)
                 elif isinstance(event, Interrupted):
                     self._note_caller_activity()

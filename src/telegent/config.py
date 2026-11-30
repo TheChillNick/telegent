@@ -35,7 +35,7 @@ class Settings(BaseSettings):
     # --- Kredensial (wajib) ---
     telegram_api_id: int
     telegram_api_hash: str
-    gemini_api_key: str
+    gemini_api_key: str = ""  # required only for VOICE_BACKEND=gemini
 
     # --- Sesi Telegram ---
     telegram_session_name: str = "userbot_session"
@@ -52,6 +52,16 @@ class Settings(BaseSettings):
     gemini_model: str = DEFAULT_GEMINI_MODEL
     system_instruction: str = DEFAULT_SYSTEM_INSTRUCTION
     greeting_prompt: str = DEFAULT_GREETING_PROMPT
+
+    # --- Voice backend: "gemini" (cloud speech-to-speech) or "local" (own models + Claude Code) ---
+    voice_backend: str = "gemini"
+    voice_bridge_base: str = "http://127.0.0.1:8459"
+    voice_bridge_token: str = ""
+    voice_greeting: str = ""
+    voice_barge_in: bool = True
+    # Incoming calls log both sides at INFO by default (upstream behaviour). Set false to keep
+    # what is said out of the container log.
+    log_transcripts: bool = True
 
     persona: str = "default"
     kai_api_base: str = ""
@@ -79,6 +89,16 @@ class Settings(BaseSettings):
     def apply_persona(self) -> "Settings":
         if self.persona not in {"default", "kai"}:
             raise ValueError("PERSONA must be default or kai")
+        if self.voice_backend not in {"gemini", "local"}:
+            raise ValueError("VOICE_BACKEND must be gemini or local")
+        if self.voice_backend == "gemini" and not self.gemini_api_key:
+            raise ValueError("GEMINI_API_KEY is required when VOICE_BACKEND=gemini")
+        if self.voice_backend == "local":
+            if not self.voice_bridge_token:
+                raise ValueError("VOICE_BRIDGE_TOKEN is required when VOICE_BACKEND=local")
+            host = self.voice_bridge_base.split("://", 1)[-1].split("/", 1)[0].rsplit(":", 1)[0]
+            if host not in {"127.0.0.1", "localhost", "[::1]"}:
+                raise ValueError("VOICE_BRIDGE_BASE must be a loopback address: caller audio goes there")
         if not self.idle_enabled and "max_call_duration" not in self.model_fields_set:
             self.max_call_duration = 0
         if self.persona == "kai":
