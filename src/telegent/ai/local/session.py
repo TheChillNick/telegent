@@ -33,6 +33,7 @@ UTTERANCE_QUEUE = 4
 class Bridge(Protocol):
     async def stt(self, pcm16k: bytes) -> str: ...
     async def tts(self, text: str) -> bytes: ...
+    def tts_stream(self, text: str) -> AsyncIterator[bytes]: ...
     def ask(self, text: str, *, user_id: int, call_id: int) -> AsyncIterator[dict[str, Any]]: ...
     async def answer(self, confirm_id: str, allow: bool) -> None: ...
     async def interrupt(self) -> bool: ...
@@ -70,6 +71,7 @@ class LocalVoiceSession:
         self._utterances: asyncio.Queue[bytes] = asyncio.Queue(maxsize=UTTERANCE_QUEUE)
         self._lines: asyncio.Queue[str] = asyncio.Queue()
         self._speaking_until = 0.0
+        self._stream_active = False
         self._speech_epoch = 0  # bumped by a barge-in: older audio is dropped
         self._ask_task: asyncio.Task[None] | None = None
         self._confirm: tuple[str, str] | None = None  # (id, question)
@@ -124,7 +126,7 @@ class LocalVoiceSession:
             self._lines.put_nowait(text)
 
     def _is_speaking(self) -> bool:
-        return self._clock() < self._speaking_until or not self._lines.empty()
+        return self._stream_active or self._clock() < self._speaking_until or not self._lines.empty()
 
     def _cut_speech(self) -> None:
         self._speech_epoch += 1
@@ -133,34 +135,51 @@ class LocalVoiceSession:
             self._lines.get_nowait()
         self._events.put_nowait(Interrupted())
 
+    async def _tts_parts(self, text: str) -> AsyncIterator[bytes]:
+        stream = getattr(self._bridge, "tts_stream", None)
+        if stream is None:
+            yield await self._bridge.tts(text)
+            return
+        async for part in stream(text):
+            yield part
+
     async def _speech_worker(self) -> None:
+        """Speaks queued lines one by one. Audio is handed over while it is still being generated."""
         while True:
             text = await self._lines.get()
             epoch = self._speech_epoch
+            started, sent, pending, announced = 0.0, 0.0, b"", False
+            self._stream_active = True
             try:
-                pcm = await self._bridge.tts(text)
+                async for part in self._tts_parts(text):
+                    if epoch != self._speech_epoch:
+                        break
+                    if not announced:
+                        announced, started = True, self._clock()
+                        self._events.put_nowait(TranscriptOut(text))
+                    pending += part
+                    while len(pending) >= OUT_CHUNK_BYTES and epoch == self._speech_epoch:
+                        chunk, pending = pending[:OUT_CHUNK_BYTES], pending[OUT_CHUNK_BYTES:]
+                        sent = await self._emit_audio(chunk, started, sent)
+                if pending and epoch == self._speech_epoch:
+                    await self._emit_audio(pending[: len(pending) // 2 * 2], started, sent)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
                 self._warn("tts", exc)
-                continue
-            if epoch != self._speech_epoch:
-                continue
-            self._events.put_nowait(TranscriptOut(text))
-            started = self._clock()
-            self._speaking_until = started + len(pcm) / 2 / OUT_RATE
-            sent = 0.0
-            for offset in range(0, len(pcm), OUT_CHUNK_BYTES):
-                if epoch != self._speech_epoch:
-                    break
-                chunk = pcm[offset:offset + OUT_CHUNK_BYTES]
-                self._events.put_nowait(AudioOut(chunk))
-                sent += len(chunk) / 2 / OUT_RATE
-                ahead = sent - (self._clock() - started)
-                if ahead > MAX_AHEAD_SEC:
-                    await self._sleep(ahead - MAX_AHEAD_SEC)
-            if epoch == self._speech_epoch:
+            finally:
+                self._stream_active = False
+            if announced and epoch == self._speech_epoch:
                 self._events.put_nowait(TurnComplete())
+
+    async def _emit_audio(self, chunk: bytes, started: float, sent: float) -> float:
+        self._events.put_nowait(AudioOut(chunk))
+        sent += len(chunk) / 2 / OUT_RATE
+        self._speaking_until = started + sent
+        ahead = sent - (self._clock() - started)
+        if ahead > MAX_AHEAD_SEC:
+            await self._sleep(ahead - MAX_AHEAD_SEC)
+        return sent
 
     # ------------------------------------------------------------ listening
     async def _utterance_worker(self) -> None:

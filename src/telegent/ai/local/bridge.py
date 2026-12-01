@@ -34,12 +34,17 @@ class BridgeClient:
             self._check(response)
             return str(response.json().get("text", "")).strip()
 
-    async def tts(self, text: str) -> bytes:
-        """Returns 24 kHz mono s16le PCM."""
+    async def tts_stream(self, text: str) -> AsyncIterator[bytes]:
+        """Yields 24 kHz mono s16le PCM as the bridge generates it."""
         async with self._client(60) as client:
-            response = await client.post(f"{self._base}/tts", json={"text": text})
-            self._check(response)
-            return response.content
+            async with client.stream("POST", f"{self._base}/tts", json={"text": text}) as response:
+                self._check(response)
+                async for part in response.aiter_bytes():
+                    if part:
+                        yield part
+
+    async def tts(self, text: str) -> bytes:
+        return b"".join([part async for part in self.tts_stream(text)])
 
     async def ask(self, text: str, *, user_id: int, call_id: int) -> AsyncIterator[dict[str, Any]]:
         """Streams one JSON object per line until the bridge closes the turn."""

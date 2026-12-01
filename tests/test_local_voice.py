@@ -175,3 +175,20 @@ def test_local_backend_needs_a_token_and_a_loopback_bridge():
     with pytest.raises(ValidationError):
         Settings(**base)  # type: ignore[arg-type]  # gemini still needs its key
     assert Settings(**base, voice_backend="local", voice_bridge_token="t").gemini_api_key == ""  # type: ignore[arg-type]
+
+
+async def test_streamed_speech_is_cut_into_chunks_and_ends_with_turn_complete():
+    class Streaming(FakeBridge):
+        async def tts_stream(self, text):
+            self.spoken.append(text)
+            for size in (1000, 5000, 3001):  # odd sizes, as a generator would send them
+                yield b"\x01\x00" * size
+
+    session = LocalVoiceSession(Streaming([]), user_id=1, call_id=2, barge_in=False)
+    session.say("Ahoj.")
+    await settle()
+    events = drain(session)
+    audio = [e.pcm24k for e in events if isinstance(e, AudioOut)]
+    assert sum(map(len, audio)) == 18002 and all(len(a) % 2 == 0 for a in audio)
+    assert isinstance(events[0], TranscriptOut) and isinstance(events[-1], TurnComplete)
+    await session.close()
