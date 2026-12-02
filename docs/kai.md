@@ -131,8 +131,15 @@ one that fails or times out logs `Discard failed for user=<id>: <error>; the pho
 (same line on Python 3.10 and 3.13). A late discard still running 0.1 s after that bound logs
 `Ring discard not confirmed for 1 call(s) …`. A DiscardCall outside the stop bound (e.g. after the ring
 deadline) that the stop interrupts logs `Discard interrupted for user=<id> by the stop; the phone may ring until
-Telegram ends the call.`; one that another deadline cancels (e.g. the setup deadline after a media failure) logs
-`Discard interrupted for user=<id>; the phone may ring until Telegram ends the call.` The stop so takes at most about 7 s plus the client stop, or 2 s plus the 10 s native
+Telegram ends the call.`; the same line appears for a bounded late discard that the process end (`asyncio.run`
+teardown) cuts. Outside the stop a failed DiscardCall logs the short line
+`Discard failed for user=<id>: <error>`. The only other canceller is the setup deadline after a media failure: it logs
+`Discard interrupted for user=<id> by the setup deadline; the cleanup discard follows.` and the call's cleanup then
+sends its own DiscardCall (silent on success, `Discard failed for user=<id>: <error>` on failure). One call can log
+two lines, both true: a stop during the media-failure discard logs the "by the stop" line and then the cleanup
+discard's `Discard failed …; the phone may ring …` line; an ID that comes after the 5 s wait (during the client stop)
+still starts its late discard, so the call logs `Ring discard not sent …` and then, when the teardown cuts that
+discard, the "by the stop" line. The stop so takes at most about 7 s plus the client stop, or 2 s plus the 10 s native
 media stop when that hangs; the deploy compose sets `stop_grace_period: 25s`.
 At stop it also logs how many native media stops are still running (not awaited).
 If Telegram never returns an ID, remote state is unknown (logged)
