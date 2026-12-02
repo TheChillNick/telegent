@@ -348,7 +348,7 @@ async def test_setup_deadline_cancelling_the_discard_does_not_blame_the_stop(mon
     assert started.is_set()
     assert not app._stop.is_set()
     interrupted = [m for m in warnings(caplog) if m.startswith('Discard interrupted')]
-    assert interrupted == ['Discard interrupted for user=7; the phone may ring until Telegram ends the call.']
+    assert interrupted == ['Discard interrupted for user=7 by the setup deadline; the cleanup discard follows.']
     assert any('Outgoing setup timed out after answer' in r.getMessage() for r in caplog.records)
     assert 'SECRET' not in caplog.text
 
@@ -425,7 +425,7 @@ async def test_discard_that_fails_after_the_stop_began_gets_the_suffix(monkeypat
 
 
 async def test_discard_cancelled_outside_the_stop_is_logged_and_reraised(monkeypatch, caplog):
-    """MOU-733 M1: the no-stop F1 branch (setup deadline after a media failure) keeps the cancel too; swallowing it
+    """MOU-733 M1 / MOU-742: the no-stop F1 branch (setup deadline after a media failure) keeps the cancel too; swallowing it
     would let the cancelled setup task run on past the deadline."""
     app, _, _, _ = setup_app(monkeypatch)
     started = asyncio.Event()
@@ -441,4 +441,45 @@ async def test_discard_cancelled_outside_the_stop_is_logged_and_reraised(monkeyp
     with pytest.raises(asyncio.CancelledError):
         await task
     assert not app._stop.is_set()
-    assert warnings(caplog) == ['Discard interrupted for user=7; the phone may ring until Telegram ends the call.']
+    assert warnings(caplog) == ['Discard interrupted for user=7 by the setup deadline; the cleanup discard follows.']
+
+
+async def _setup_deadline_cuts_the_media_failure_discard(monkeypatch, caplog, cleanup):
+    """Media setup fails -> its DiscardCall(Disconnect) hangs -> the setup deadline cancels it -> cleanup discards."""
+    app, _, _, established = setup_app(monkeypatch, kai_call_ring_timeout=5, kai_call_setup_timeout=0.3)
+    app.ntg.connect_p2p.side_effect = RuntimeError('SECRET media')
+    sent = []
+
+    async def first_hangs(query, original, **kw):
+        sent.append(type(query.reason).__name__)
+        if len(sent) == 1:
+            await asyncio.Event().wait()
+        return await cleanup()
+    patch_invoke(app, functions.phone.DiscardCall, first_hangs)
+    caplog.set_level(logging.INFO)
+    dial, _ = await start_dial(app)
+    await accept(app, established)
+    assert await asyncio.wait_for(dial, 3) == 'failed'
+    assert not app._stop.is_set()
+    assert sent == ['PhoneCallDiscardReasonDisconnect', 'PhoneCallDiscardReasonDisconnect']
+    assert 'SECRET' not in caplog.text
+    return [m for m in warnings(caplog) if 'Discard' in m]
+
+
+async def test_setup_deadline_line_is_true_when_the_cleanup_discard_succeeds(monkeypatch, caplog):
+    """MOU-733 T2a / MOU-742: the call was answered and the cleanup discard goes through, so the line names the
+    deadline and the cleanup discard, not a ringing phone."""
+    async def ok():
+        return None
+    assert await _setup_deadline_cuts_the_media_failure_discard(monkeypatch, caplog, ok) == [
+        'Discard interrupted for user=7 by the setup deadline; the cleanup discard follows.']
+    assert 'phone may ring' not in caplog.text
+
+
+async def test_setup_deadline_line_is_followed_by_the_failed_cleanup_discard(monkeypatch, caplog):
+    """MOU-733 T2b / MOU-742: a failing cleanup discard logs its own short line right after it."""
+    async def boom():
+        raise ConnectionError('SECRET peer text')
+    assert await _setup_deadline_cuts_the_media_failure_discard(monkeypatch, caplog, boom) == [
+        'Discard interrupted for user=7 by the setup deadline; the cleanup discard follows.',
+        'Discard failed for user=7: ConnectionError']

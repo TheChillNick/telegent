@@ -655,8 +655,8 @@ class TelegentApp:
             if self._stop.is_set():
                 self._log.warning("Discard interrupted for user=%s by the stop; the phone may ring until Telegram "
                                   "ends the call.", user_id)
-            else:  # e.g. the setup deadline cancels the media-failure discard
-                self._log.warning("Discard interrupted for user=%s; the phone may ring until Telegram ends the call.",
+            else:  # only the setup deadline (MOU-742): _call_outgoing's cleanup discard follows
+                self._log.warning("Discard interrupted for user=%s by the setup deadline; the cleanup discard follows.",
                                   user_id)
             raise
 
