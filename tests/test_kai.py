@@ -108,18 +108,35 @@ async def test_goaway_resumes_without_ending_telegram():
 ])
 async def test_kai_tools_fake_transport(name, args, method):
     def transport(request):
+        assert request.headers["authorization"] == "Bearer fake"
+        if name == "create_task" and request.method == "GET" and request.url.path == "/api/requests/req-1":
+            return httpx.Response(200, json={
+                "id": "req-1", "status": "queued", "issue_id": "iss-1",
+                "identifier": "MOU-963", "agent": "Codex", "ahead": 1,
+            })
         assert request.method == method
         assert request.url.path == "/api/" + name
-        assert request.headers["authorization"] == "Bearer fake"
         if method == "POST":
             assert json.loads(request.content) == {**args, "user_id": 7, "call_id": 8}
         else:
             assert request.url.params["user_id"] == "7"
-        return httpx.Response(202 if name == "create_task" else 200, json={"id": "queued"})
-    tools = KaiTools("https://kai.invalid/api", "fake", transport=httpx.MockTransport(transport))
+        return httpx.Response(202 if name == "create_task" else 200, json={"id": "req-1", "status": "pending"})
+    tracked = []
+    tools = KaiTools(
+        "https://kai.invalid/api", "fake",
+        transport=httpx.MockTransport(transport),
+        poll_interval=0.01, poll_timeout=0.5,
+    )
     spec = next(s for s in tools.specs() if s.name == name)
-    result = await spec.handler(ToolContext(7, 8), args)
-    assert result == ({"message": "on it", "task": {"id": "queued"}} if name == "create_task" else {"id": "queued"})
+    result = await spec.handler(ToolContext(7, 8, track_task=tracked.append), args)
+    if name == "create_task":
+        assert result["status"] == "queued"
+        assert result["identifier"] == "MOU-963"
+        assert result["agent"] == "Codex"
+        assert result["ahead"] == 1
+        assert tracked == ["MOU-963"]
+    else:
+        assert result == {"id": "req-1", "status": "pending"}
 
 
 async def test_jsonl_new_complete_lines_only(tmp_path):
@@ -286,3 +303,94 @@ async def test_memory_file_read_per_call_capped_and_marked_untrusted(tmp_path):
     third_prompt = configs[2].system_instruction.parts[0].text
     assert "Aktualizovaný projekt: Site Factory" in third_prompt
     assert "Furiosa" not in third_prompt
+
+
+def test_kai_tool_specs_behavior_scheduling_and_timeouts():
+    """D4/D5/E5: verify behavior, scheduling, cancellable, and timeouts on KaiTools."""
+    specs = {s.name: s for s in KaiTools("https://kai.invalid/api", "fake").specs()}
+    assert set(specs) == {"get_status", "create_task", "capture_note", "request_confirm", "check_task"}
+    for write_name in ("create_task", "capture_note", "request_confirm"):
+        assert specs[write_name].behavior == "NON_BLOCKING"
+        assert specs[write_name].scheduling == "WHEN_IDLE"
+        assert specs[write_name].cancellable is False
+    assert specs["create_task"].timeout == 10.0
+    for read_name in ("get_status", "check_task"):
+        assert specs[read_name].behavior == "BLOCKING"
+        assert specs[read_name].scheduling is None
+        assert specs[read_name].cancellable is True
+    assert specs["check_task"].timeout >= 10.0
+
+
+async def test_create_task_polls_until_queued_and_handles_timeout_and_failure():
+    """E2: create_task polls GET /api/requests/{id} for identifier/agent/ahead, or returns pending/failed."""
+    polls = 0
+
+    def transport_eventual(request):
+        nonlocal polls
+        if request.method == "POST":
+            return httpx.Response(202, json={"id": "req-2", "status": "pending"})
+        polls += 1
+        if polls < 3:
+            return httpx.Response(200, json={"id": "req-2", "status": "pending"})
+        return httpx.Response(200, json={
+            "id": "req-2", "status": "queued", "issue_id": "iss-2",
+            "identifier": "MOU-965", "agent": "Codex", "ahead": 0,
+        })
+
+    tools = KaiTools("https://kai.invalid/api", "fake", transport=httpx.MockTransport(transport_eventual),
+                     poll_interval=0.01, poll_timeout=0.5)
+    spec = next(s for s in tools.specs() if s.name == "create_task")
+    tracked = []
+    res = await spec.handler(ToolContext(1, 2, track_task=tracked.append), {"title": "Fix bug"})
+    assert res["identifier"] == "MOU-965"
+    assert res["ahead"] == 0
+    assert polls == 3
+    assert tracked == ["MOU-965"]
+
+    # Timeout -> still pending, does not fail
+    def transport_pending(request):
+        if request.method == "POST":
+            return httpx.Response(202, json={"id": "req-3", "status": "pending"})
+        return httpx.Response(200, json={"id": "req-3", "status": "pending"})
+
+    tools_slow = KaiTools("https://kai.invalid/api", "fake", transport=httpx.MockTransport(transport_pending),
+                          poll_interval=0.01, poll_timeout=0.04)
+    spec_slow = next(s for s in tools_slow.specs() if s.name == "create_task")
+    res_slow = await spec_slow.handler(ToolContext(1, 2), {"title": "Slow"})
+    assert res_slow == {"status": "pending", "task_id": "req-3"}
+
+    # Failed -> status failed
+    def transport_failed(request):
+        if request.method == "POST":
+            return httpx.Response(202, json={"id": "req-4", "status": "pending"})
+        return httpx.Response(200, json={"id": "req-4", "status": "failed", "error": "Paperclip down"})
+
+    tools_fail = KaiTools("https://kai.invalid/api", "fake", transport=httpx.MockTransport(transport_failed),
+                          poll_interval=0.01, poll_timeout=0.5)
+    spec_fail = next(s for s in tools_fail.specs() if s.name == "create_task")
+    res_fail = await spec_fail.handler(ToolContext(1, 2), {"title": "Fail"})
+    assert res_fail["status"] == "failed"
+
+
+async def test_check_task_verified_unverified_and_404():
+    """E5: check_task calls GET /api/task/{identifier} and handles 404 as unverified."""
+    def transport(request):
+        assert request.method == "GET"
+        assert request.headers["authorization"] == "Bearer fake"
+        if request.url.path == "/api/task/MOU-963":
+            return httpx.Response(200, json={"identifier": "MOU-963", "status": "done", "verified": True})
+        if request.url.path == "/api/task/MOU-964":
+            return httpx.Response(200, json={"identifier": "MOU-964", "status": "done", "verified": False})
+        return httpx.Response(404, json={"error": "Not found"})
+
+    tools = KaiTools("https://kai.invalid/api", "fake", transport=httpx.MockTransport(transport))
+    spec = next(s for s in tools.specs() if s.name == "check_task")
+    assert await spec.handler(ToolContext(1, 2), {"identifier": "MOU-963"}) == {
+        "identifier": "MOU-963", "status": "done", "verified": True,
+    }
+    assert await spec.handler(ToolContext(1, 2), {"identifier": "MOU-964"}) == {
+        "identifier": "MOU-964", "status": "done", "verified": False,
+    }
+    missing = await spec.handler(ToolContext(1, 2), {"identifier": "MOU-404"})
+    assert missing["verified"] is False
+    assert missing["status"] == "unknown"

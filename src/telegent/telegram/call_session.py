@@ -92,6 +92,8 @@ class CallSession:
         self._outbound_framer = PcmFramer(settings.tg_frame_bytes)
         self._tasks: list[asyncio.Task] = []
         self._tool_tasks: dict[str, asyncio.Task] = {}
+        self._tool_names: dict[str, str] = {}
+        self._call_task_ids: set[str] = set()
         self._live: Optional[LiveVoiceSession] = None
         self._live_task: Optional[asyncio.Task] = None
         self._ending = asyncio.Event()
@@ -221,6 +223,7 @@ class CallSession:
             if task is not current:
                 task.cancel()
         self._tool_tasks.clear()
+        self._tool_names.clear()
 
         cancellable = [task for task in self._tasks if task is not current]
         for task in cancellable:
@@ -372,8 +375,15 @@ class CallSession:
                 pass
 
     # --------------------------------------------------------------- tools
+    def track_task(self, identifier: str) -> None:
+        """Record a Paperclip task identifier created in this call (for E6 event filtering)."""
+        cleaned = identifier.strip().upper()
+        if cleaned:
+            self._call_task_ids.add(cleaned)
+
     def _spawn_tool(self, event: ToolCallEvent) -> None:
         request = ToolRequest(id=event.id, name=event.name, args=event.args)
+        self._tool_names[event.id] = event.name
         task = asyncio.create_task(self._run_tool(request), name=f"tool-{event.name}-{event.id}")
         self._tool_tasks[event.id] = task
 
@@ -384,11 +394,13 @@ class CallSession:
             call_id=self.call_id,
             logger=self._log,
             hangup=self.schedule_hangup,
+            track_task=self.track_task,
         )
         try:
             result = await self._tools.execute(ctx, request)
         finally:
             self._tool_tasks.pop(request.id, None)
+            self._tool_names.pop(request.id, None)
 
         if self._live is not None:
             try:
@@ -400,7 +412,17 @@ class CallSession:
                 self._log.warning("Gagal mengirim hasil tool '%s': %s", request.name, exc)
 
     def _cancel_tool(self, tool_id: str) -> None:
+        tool_name = self._tool_names.get(tool_id)
+        spec = self._tools.specs.get(tool_name) if tool_name else None
+        if spec is not None and not spec.cancellable:
+            self._log.info(
+                "Mengabaikan pembatalan untuk write tool '%s' (id=%s) yang sudah berjalan.",
+                tool_name,
+                tool_id,
+            )
+            return
         task = self._tool_tasks.pop(tool_id, None)
+        self._tool_names.pop(tool_id, None)
         if task is not None:
             task.cancel()
 

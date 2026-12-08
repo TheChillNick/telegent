@@ -121,3 +121,36 @@ def test_default_tools_berisi_end_call():
 
     names = {spec.name for spec in default_tools()}
     assert {"get_current_datetime", "end_call"} <= names
+
+
+async def test_non_blocking_declaration_and_scheduling_carry():
+    """D1/D2: NON_BLOCKING declaration and scheduling carried on success, timeout, error."""
+    from google.genai import types as genai_types
+
+    async def ok_handler(ctx, args):
+        return {"ok": True}
+
+    async def slow_handler(ctx, args):
+        await asyncio.sleep(5)
+        return {}
+
+    async def err_handler(ctx, args):
+        raise RuntimeError("boom")
+
+    registry = (
+        ToolRegistry()
+        .register(ToolSpec(name="nb_ok", description="d", handler=ok_handler, behavior="NON_BLOCKING", scheduling="WHEN_IDLE"))
+        .register(ToolSpec(name="nb_slow", description="d", handler=slow_handler, timeout=0.05, behavior="NON_BLOCKING", scheduling="WHEN_IDLE"))
+        .register(ToolSpec(name="nb_err", description="d", handler=err_handler, behavior="NON_BLOCKING", scheduling="WHEN_IDLE"))
+    )
+    decls = registry.declarations()
+    assert decls is not None
+    by_name = {fn.name: fn for fn in (decls[0].function_declarations or [])}
+    assert by_name["nb_ok"].behavior == genai_types.Behavior.NON_BLOCKING
+
+    r_ok = await registry.execute(_ctx(), ToolRequest(id="1", name="nb_ok", args={}))
+    assert r_ok.scheduling == "WHEN_IDLE"
+    r_to = await registry.execute(_ctx(), ToolRequest(id="2", name="nb_slow", args={}))
+    assert r_to.scheduling == "WHEN_IDLE"
+    r_err = await registry.execute(_ctx(), ToolRequest(id="3", name="nb_err", args={}))
+    assert r_err.scheduling == "WHEN_IDLE"

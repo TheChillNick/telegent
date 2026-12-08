@@ -67,7 +67,16 @@ class GeminiLiveSession:
         async with self._send_lock:
             await self._ws.send_tool_response(
                 function_responses=[
-                    genai_types.FunctionResponse(id=r.id, name=r.name, response=r.response)
+                    genai_types.FunctionResponse(
+                        id=r.id,
+                        name=r.name,
+                        response=r.response,
+                        scheduling=(
+                            genai_types.FunctionResponseScheduling[r.scheduling]
+                            if r.scheduling
+                            else None
+                        ),
+                    )
                     for r in responses
                 ]
             )
