@@ -26,6 +26,13 @@ from telegent.ai.events import (
 from telegent.ai.tools.spec import ToolResponse
 
 
+
+
+def _is_resumption_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(tok in msg for tok in ("resum", "handle", "invalid_argument", "not_found"))
+
+
 class GeminiLiveSession:
     """Membungkus `AsyncSession` milik google-genai menjadi antarmuka netral."""
 
@@ -69,11 +76,24 @@ class GeminiLiveSession:
         while not self._closed:
             async for response in self._ws.receive():
                 update = getattr(response, "session_resumption_update", None)
-                if update is not None:
-                    self._handle = update.new_handle if update.resumable else None
+                if update is not None and update.resumable and update.new_handle:
+                    self._handle = update.new_handle
                 if getattr(response, "go_away", None) is not None and self._reconnect:
                     async with self._send_lock:
-                        self._ws = await self._reconnect(self._handle)
+                        handle = self._handle
+                        try:
+                            self._ws = await self._reconnect(handle)
+                        except Exception as exc:  # noqa: BLE001
+                            if handle is not None and _is_resumption_error(exc):
+                                if self._log is not None:
+                                    self._log.warning(
+                                        "Handle resumable ditolak (%s); menyambung ulang sesi baru.",
+                                        exc,
+                                    )
+                                self._handle = None
+                                self._ws = await self._reconnect(None)
+                            else:
+                                raise
                     break
                 server_content = response.server_content
                 if server_content is not None:

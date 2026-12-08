@@ -90,7 +90,7 @@ async def test_datetime_tool():
     registry = Reg().register(make_datetime_tool())
     result = await registry.execute(_ctx(), ToolRequest(id="1", name="get_current_datetime", args={}))
     output = result.response["output"]
-    assert output["timezone"] == "Asia/Jakarta"
+    assert output["timezone"] == "Europe/Prague"
     assert "iso" in output and "human" in output
 
 

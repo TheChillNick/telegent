@@ -74,3 +74,22 @@ def test_default_batas_durasi_dan_rate_limit():
     assert settings.max_call_duration == 600.0
     assert settings.max_calls_per_window == 5
     assert settings.call_window_seconds == 60.0
+
+
+def test_jarvis_settings_defaults_and_env(monkeypatch, tmp_path):
+    """A1, C1, C4, F1: voice, VAD silence, memory file, short Kai greeting."""
+    defaults = _settings()
+    assert defaults.gemini_voice == ""
+    assert defaults.vad_silence_ms == 500
+    assert defaults.kai_memory_file == ""
+
+    mem_path = tmp_path / "owner-memory.md"
+    monkeypatch.setenv("GEMINI_VOICE", "Charon")
+    monkeypatch.setenv("VAD_SILENCE_MS", "450")
+    monkeypatch.setenv("KAI_MEMORY_FILE", str(mem_path))
+    monkeypatch.setenv("PERSONA", "kai")
+    configured = _settings()
+    assert configured.gemini_voice == "Charon"
+    assert configured.vad_silence_ms == 450
+    assert configured.kai_memory_file == str(mem_path)
+    assert configured.greeting_prompt == "Řekni jen: Kai, poslouchám."
