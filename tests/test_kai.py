@@ -308,7 +308,8 @@ async def test_memory_file_read_per_call_capped_and_marked_untrusted(tmp_path):
 def test_kai_tool_specs_behavior_scheduling_and_timeouts():
     """D4/D5/E5: verify behavior, scheduling, cancellable, and timeouts on KaiTools."""
     specs = {s.name: s for s in KaiTools("https://kai.invalid/api", "fake").specs()}
-    assert set(specs) == {"get_status", "create_task", "capture_note", "request_confirm", "check_task"}
+    assert set(specs) == {"get_status", "create_task", "capture_note", "request_confirm", "check_task",
+                          "ask_now", "do_now"}
     for write_name in ("create_task", "capture_note", "request_confirm"):
         assert specs[write_name].behavior == "NON_BLOCKING"
         assert specs[write_name].scheduling == "WHEN_IDLE"
@@ -394,6 +395,95 @@ async def test_check_task_verified_unverified_and_404():
     missing = await spec.handler(ToolContext(1, 2), {"identifier": "MOU-404"})
     assert missing["verified"] is False
     assert missing["status"] == "unknown"
+
+
+def _now_tools(handler):
+    return {s.name: s for s in KaiTools("https://kai.invalid/api", "fake",
+                                        transport=httpx.MockTransport(handler)).specs()}
+
+
+def test_ask_now_spec_scheduling():
+    spec = {s.name: s for s in KaiTools("https://kai.invalid/api", "fake").specs()}["ask_now"]
+    assert spec.behavior == "NON_BLOCKING"
+    assert spec.scheduling == "WHEN_IDLE"
+    assert spec.timeout == 20.0
+    assert spec.cancellable is True
+    assert spec.parameters_json_schema["required"] == ["question"]
+
+
+async def test_ask_now_posts_question_and_speaks_answer():
+    seen = []
+
+    def handler(request):
+        seen.append((request.method, request.url.path, json.loads(request.content),
+                     request.headers["authorization"]))
+        return httpx.Response(200, json={"ok": True, "answer": "Disk je na 63 %.", "remaining_today": 4.9})
+
+    res = await _now_tools(handler)["ask_now"].handler(ToolContext(1, 2), {"question": "Jak je na tom disk?"})
+    assert seen == [("POST", "/api/ask_now", {"question": "Jak je na tom disk?", "user_id": 1, "call_id": 2},
+                     "Bearer fake")]
+    assert res["say"] == "Disk je na 63 %."
+
+
+async def test_ask_now_refusal_is_spoken_not_raised():
+    def handler(request):
+        return httpx.Response(200, json={"ok": False, "reason": "cap"})
+
+    res = await _now_tools(handler)["ask_now"].handler(ToolContext(1, 2), {"question": "Proč?"})
+    assert res["ok"] is False
+    assert "limit" in res["say"].lower()
+
+
+def test_do_now_not_cancellable():
+    spec = {s.name: s for s in KaiTools("https://kai.invalid/api", "fake").specs()}["do_now"]
+    assert spec.behavior == "NON_BLOCKING"
+    assert spec.scheduling == "WHEN_IDLE"
+    assert spec.timeout == 10.0
+    assert spec.cancellable is False
+    assert spec.parameters_json_schema["required"] == ["title"]
+
+
+async def test_do_now_spoken_lines():
+    replies = [
+        {"ok": True, "identifier": "MOU-990", "agent": "Prometheus", "mode": "now", "remaining_today": 3.5},
+        {"ok": True, "identifier": "MOU-991", "agent": "Prometheus", "mode": "queued_cap", "remaining_today": 0.4},
+    ]
+    bodies = []
+
+    def handler(request):
+        assert request.method == "POST" and request.url.path == "/api/do_now"
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json=replies[len(bodies) - 1])
+
+    spec = _now_tools(handler)["do_now"]
+    tracked = []
+    now = await spec.handler(ToolContext(1, 2, track_task=tracked.append), {"title": "Oprav backup"})
+    assert now["say"] == "Spouštím teď jako MOU-990, na API dnes zbývá $3.50."
+    queued = await spec.handler(ToolContext(1, 2, track_task=tracked.append), {"title": "Oprav CRM"})
+    assert queued["say"] == "Limit na dnes vyčerpán, dávám MOU-991 do fronty."
+    assert tracked == ["MOU-990", "MOU-991"]
+    assert bodies[0] == {"title": "Oprav backup", "user_id": 1, "call_id": 2}
+
+
+async def test_do_now_backend_error_raises():
+    def handler(request):
+        return httpx.Response(502, json={"error": "Paperclip down"})
+
+    with pytest.raises(RuntimeError):
+        await _now_tools(handler)["do_now"].handler(ToolContext(1, 2), {"title": "X"})
+
+
+def test_tools_registered():
+    app = TelegentApp(settings(idle_enabled=False, kai_api_base="https://kai.invalid/api", kai_api_token="fake"))
+    names = set(app.tools.specs)
+    assert {"ask_now", "do_now", "create_task"} <= names
+
+
+def test_persona_now_tool_rules():
+    prompt = settings(persona="kai").system_instruction
+    assert "do_now" in prompt and "ask_now" in prompt
+    assert "hned" in prompt and "urgent" in prompt
+    assert "Spouštím teď jako" in prompt
 
 
 def test_jarvis_persona_rules():

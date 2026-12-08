@@ -81,7 +81,88 @@ class KaiTools:
             self._make_capture_note(),
             self._make_request_confirm(),
             self._make_check_task(),
+            self._make_ask_now(),
+            self._make_do_now(),
         ]
+
+    async def _post(self, path: str, ctx: ToolContext, args: dict[str, Any], timeout: float) -> dict[str, Any]:
+        async with httpx.AsyncClient(
+            transport=self.transport, timeout=timeout, follow_redirects=False
+        ) as client:
+            response = await client.post(
+                f"{self.base}/{path}",
+                headers=self._headers(),
+                json={**args, "user_id": ctx.user_id, "call_id": ctx.call_id},
+            )
+            if not response.is_success:
+                raise RuntimeError(f"Kai API returned HTTP {response.status_code}")
+            return response.json()
+
+    def _make_ask_now(self) -> ToolSpec:
+        refusals = {
+            "cap": "Na API je dnes limit vyčerpán, odpovím jen z toho, co vím.",
+            "timeout": "Claude neodpověděl včas.",
+        }
+
+        async def handler(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+            data = await self._post("ask_now", ctx, {"question": args.get("question")}, timeout=19.0)
+            if data.get("ok") and isinstance(data.get("answer"), str):
+                return {**data, "say": data["answer"]}
+            reason = data.get("reason") or "error"
+            return {"ok": False, "reason": reason, "say": refusals.get(reason, "Claude teď nejde použít.")}
+
+        return ToolSpec(
+            name="ask_now",
+            description=(
+                "Ask Claude (paid API, capped per day) a question that needs reasoning over the "
+                "current server state. Returns a short spoken answer in 'say'."
+            ),
+            handler=handler,
+            parameters_json_schema={
+                "type": "object",
+                "properties": {"question": {"type": "string"}},
+                "required": ["question"],
+            },
+            timeout=20.0,
+            behavior="NON_BLOCKING",
+            scheduling="WHEN_IDLE",
+            cancellable=True,
+        )
+
+    def _make_do_now(self) -> ToolSpec:
+        async def handler(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+            data = await self._post("do_now", ctx, {"title": args.get("title")}, timeout=9.0)
+            identifier = data.get("identifier")
+            if not data.get("ok") or not isinstance(identifier, str) or not identifier.strip():
+                raise RuntimeError("Kai do_now returned no task identifier")
+            identifier = identifier.strip()
+            if ctx.track_task is not None:
+                ctx.track_task(identifier)
+            if data.get("mode") == "now":
+                remaining = float(data.get("remaining_today") or 0.0)
+                say = f"Spouštím teď jako {identifier}, na API dnes zbývá ${remaining:.2f}."
+            else:
+                say = f"Limit na dnes vyčerpán, dávám {identifier} do fronty."
+            return {**data, "identifier": identifier, "say": say}
+
+        return ToolSpec(
+            name="do_now",
+            description=(
+                "Start a hard task for Prometheus at once (subscription first, else the capped "
+                "Claude API). Use only when Štěpán asks for it now/urgently. Accepted means "
+                "started or queued, never finished. Speak the returned 'say' line."
+            ),
+            handler=handler,
+            parameters_json_schema={
+                "type": "object",
+                "properties": {"title": {"type": "string"}},
+                "required": ["title"],
+            },
+            timeout=10.0,
+            behavior="NON_BLOCKING",
+            scheduling="WHEN_IDLE",
+            cancellable=False,
+        )
 
     def _make_get_status(self) -> ToolSpec:
         async def handler(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
