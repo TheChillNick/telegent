@@ -8,7 +8,7 @@ from contextlib import AbstractAsyncContextManager
 from enum import Enum
 from typing import Any, Awaitable, Callable, Optional
 
-from telegent.ai.event_reader import read_events
+from telegent.ai.event_reader import format_kai_task_event, read_events
 from telegent.ai.events import (
     AudioOut,
     Interrupted,
@@ -33,6 +33,8 @@ GEMINI_SILENCE_16K = b"\x00" * 640
 MAX_INBOUND_BURST_CHUNKS = 50  # 50 * 20 ms = ~1 s cap per tick
 GREETING_TIMEOUT_SEC = 2.0
 OUTBOUND_PREFILL_FRAMES = 6  # 6 * 10 ms = 60 ms
+EVENT_AI_QUIET_SEC = 1.5
+EVENT_POLL_INTERVAL = 0.2
 
 # Pengakhiran panggilan: tunggu audio jawaban benar-benar habis sebelum menutup.
 HANGUP_QUIET_SEC = 0.5
@@ -94,6 +96,7 @@ class CallSession:
         self._tool_tasks: dict[str, asyncio.Task] = {}
         self._tool_names: dict[str, str] = {}
         self._call_task_ids: set[str] = set()
+        self._pending_events: asyncio.Queue[str] = asyncio.Queue(maxsize=32)
         self._live: Optional[LiveVoiceSession] = None
         self._live_task: Optional[asyncio.Task] = None
         self._ending = asyncio.Event()
@@ -183,7 +186,12 @@ class CallSession:
 
                 if self._settings.kai_events_file:
                     self._tasks.append(asyncio.create_task(read_events(
-                        self._settings.kai_events_file, self._send_prompt)))
+                        self._settings.kai_events_file,
+                        self._enqueue_kai_event,
+                        accept=self._is_call_event,
+                        formatter=format_kai_task_event,
+                    )))
+                    self._tasks.append(asyncio.create_task(self._event_injector_worker()))
                 await self._ending.wait()
         except asyncio.CancelledError:
             raise
@@ -477,6 +485,52 @@ class CallSession:
         """Catat bahwa penelpon bersuara (mereset timer diam & status konfirmasi)."""
         self._last_caller_activity = time.monotonic()
         self._idle_prompted = False
+
+    # --------------------------------------------------------------- kai events
+    def _is_call_event(self, event: dict[str, Any]) -> bool:
+        """Accept only events for tasks created in this call (or explicitly flagged for Kai).
+
+        The `quiet` flag from pc-events is intentionally ignored because Kai voice
+        tasks are currently emitted with `quiet: true`.
+        """
+        raw_ident = event.get("issue") or event.get("identifier")
+        if isinstance(raw_ident, str) and raw_ident.strip().upper() in self._call_task_ids:
+            return True
+        if event.get("kai_call_id") == self.call_id or event.get("kai_owned") is True:
+            return True
+        return False
+
+    async def _enqueue_kai_event(self, text: str) -> None:
+        if self._pending_events.full():
+            try:
+                self._pending_events.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        try:
+            self._pending_events.put_nowait(text)
+        except asyncio.QueueFull:
+            pass
+
+    async def _event_injector_worker(self) -> None:
+        """Deliver queued Kai task events only when outbound audio is empty and AI is quiet."""
+        try:
+            while self.state == SessionState.ACTIVE:
+                text = await self._pending_events.get()
+                while self.state == SessionState.ACTIVE:
+                    ai_idle = time.monotonic() - self._last_output_activity
+                    if (
+                        not self.is_greeting
+                        and self.tg_out_queue.empty()
+                        and ai_idle >= EVENT_AI_QUIET_SEC
+                    ):
+                        break
+                    await asyncio.sleep(EVENT_POLL_INTERVAL)
+                if self.state != SessionState.ACTIVE:
+                    break
+                self._last_output_activity = time.monotonic()
+                await self._send_prompt(text)
+        except asyncio.CancelledError:
+            pass
 
     async def _send_prompt(self, text: str) -> None:
         if self._live is None:

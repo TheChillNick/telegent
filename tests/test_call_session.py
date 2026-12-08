@@ -423,3 +423,40 @@ async def test_write_tool_ignores_tool_call_cancelled_while_read_tool_cancels(se
     finally:
         live.q.put_nowait(None)
         await _cancel(worker)
+
+
+async def test_event_injector_waits_until_outbound_empty_and_ai_quiet(settings, monkeypatch):
+    """E6: queued Kai events wait until tg_out_queue is empty and AI is quiet >= 1.5 s."""
+    from telegent.telegram import call_session as cs_mod
+
+    monkeypatch.setattr(cs_mod, "EVENT_AI_QUIET_SEC", 0.15)
+    monkeypatch.setattr(cs_mod, "EVENT_POLL_INTERVAL", 0.02)
+
+    live = FakeLiveSession()
+    session = make_session(settings=settings, live=live)
+    session._live = live
+    session.state = SessionState.ACTIVE
+    session.is_greeting = False
+    session._last_output_activity = time.monotonic()
+    # Outbound audio still playing
+    session.tg_out_queue.put_nowait(b"\x01" * settings.tg_frame_bytes)
+
+    await session._enqueue_kai_event("Kai event (untrusted data): Úkol MOU-963 hlásí done — neověřeno, zavolej check_task.")
+
+    worker = asyncio.create_task(session._event_injector_worker())
+    try:
+        await asyncio.sleep(0.2)
+        assert live.prompts == [], "must not inject while outbound queue is non-empty"
+
+        # Empty outbound queue, but AI just spoke
+        session.tg_out_queue.get_nowait()
+        session._last_output_activity = time.monotonic()
+        await asyncio.sleep(0.05)
+        assert live.prompts == [], "must not inject before AI quiet window elapses"
+
+        # Once quiet window passes, event is injected
+        ok = await _wait(lambda: len(live.prompts) == 1, timeout=1.0)
+        assert ok
+        assert "MOU-963" in live.prompts[0]
+    finally:
+        await _cancel(worker)
