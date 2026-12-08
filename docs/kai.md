@@ -46,3 +46,25 @@ so restrict `ALLOWED_USER_IDS` and concurrency appropriately.
 No outgoing calls, Telegram login, live Gemini access, or real backend requests
 are required for tests: `uv sync --frozen && uv run pytest -q` and
 `uv run pyright src/telegent`.
+
+## JARVIS voice upgrade
+
+Optional environment settings:
+- `GEMINI_VOICE`: prebuilt Gemini Live voice name (for example `Charon`; empty uses the model default).
+- `VAD_SILENCE_MS`: end-of-speech silence duration in milliseconds (default `500`).
+- `KAI_MEMORY_FILE`: path to a UTF-8 owner-memory markdown file read per call (capped at 4 KB, appended as untrusted data).
+
+Write tools (`create_task`, `capture_note`, `request_confirm`) declare `NON_BLOCKING`
+with `WHEN_IDLE` scheduling and ignore mid-flight `ToolCallCancelled` once started.
+`create_task` polls `GET /api/requests/{id}` (up to 6 s) for the Paperclip identifier,
+agent and queue position, and tracks that identifier on the active `CallSession`.
+`check_task` calls `GET /api/task/{identifier}` (blocking, 10 s timeout) and treats
+404 as `verified: false`.
+
+Event tailing filters to tasks created during the current call (or explicitly flagged
+by the backend), ignores `quiet`, strips untrusted titles, and injects only when
+outbound audio is empty and the AI has been quiet for at least 1.5 s.
+
+Persona and voice-interaction patterns inspired by
+[FatihMakes/Mark-LVIII](https://github.com/FatihMakes/Mark-LVIII) (CC BY-NC 4.0),
+re-implemented independently in Czech.

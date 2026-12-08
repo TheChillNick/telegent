@@ -57,15 +57,16 @@ class ToolRegistry:
             result = await asyncio.wait_for(
                 self._invoke(spec, ctx, request.args), timeout=spec.timeout
             )
-            return ToolResponse(request.id, request.name, {"output": result})
+            return ToolResponse(request.id, request.name, {"output": result}, spec.scheduling)
         except asyncio.TimeoutError:
             return ToolResponse(
                 request.id,
                 request.name,
                 {"error": f"Tool '{request.name}' timeout setelah {spec.timeout}s"},
+                spec.scheduling,
             )
         except Exception as exc:  # noqa: BLE001 - error tool tidak boleh mematikan sesi
-            return ToolResponse(request.id, request.name, {"error": str(exc)})
+            return ToolResponse(request.id, request.name, {"error": str(exc)}, spec.scheduling)
 
     async def _invoke(
         self, spec: ToolSpec, ctx: ToolContext, args: dict[str, Any]

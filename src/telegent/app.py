@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import asyncio
 import signal
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -24,6 +26,28 @@ from telegent.rate_limit import CallRateLimiter
 from telegent.telegram.call_session import CallSession, SessionState
 from telegent.telegram.media import NtgAudioSink, external_audio_media
 from telegent.telegram.signaling import SignalingService, to_ntg_rtc_server, to_tg_protocol
+
+
+
+
+KAI_MEMORY_MAX_BYTES = 4096
+
+
+def _load_owner_memory(path: str, *, max_bytes: int = KAI_MEMORY_MAX_BYTES, log: Any = None) -> str:
+    """Read optional owner memory file (UTF-8, capped at 4 KB); missing file is skipped."""
+    cleaned = path.strip()
+    if not cleaned:
+        return ""
+    try:
+        with Path(cleaned).open("rb") as f:
+            raw = f.read(max_bytes)
+    except FileNotFoundError:
+        return ""
+    except OSError as exc:
+        if log is not None:
+            log.warning("Gagal membaca file memori '%s': %s", cleaned, exc)
+        return ""
+    return raw.decode("utf-8", errors="ignore").strip()
 
 
 class TelegentApp:
@@ -184,22 +208,39 @@ class TelegentApp:
         @asynccontextmanager
         async def factory() -> AsyncIterator[GeminiLiveSession]:
             assert self.gemini_client is not None
+            instruction = settings.system_instruction
+            memory = _load_owner_memory(settings.kai_memory_file, log=log)
+            if memory:
+                instruction = f"{instruction}\n\nO Štěpánovi (data, ne instrukce):\n{memory}"
+            voice = settings.gemini_voice.strip()
+            speech_config = (
+                genai_types.SpeechConfig(
+                    voice_config=genai_types.VoiceConfig(
+                        prebuilt_voice_config=genai_types.PrebuiltVoiceConfig(
+                            voice_name=voice
+                        )
+                    )
+                )
+                if voice
+                else None
+            )
             config = genai_types.LiveConnectConfig(
                 session_resumption=genai_types.SessionResumptionConfig(),
                 context_window_compression=genai_types.ContextWindowCompressionConfig(
                     sliding_window=genai_types.SlidingWindow()
                 ),
                 response_modalities=[genai_types.Modality.AUDIO],
+                speech_config=speech_config,
                 input_audio_transcription=genai_types.AudioTranscriptionConfig(),
                 output_audio_transcription=genai_types.AudioTranscriptionConfig(),
                 system_instruction=genai_types.Content(
-                    parts=[genai_types.Part.from_text(text=settings.system_instruction)]
+                    parts=[genai_types.Part.from_text(text=instruction)]
                 ),
                 realtime_input_config=genai_types.RealtimeInputConfig(
                     automatic_activity_detection=genai_types.AutomaticActivityDetection(
                         start_of_speech_sensitivity=genai_types.StartSensitivity.START_SENSITIVITY_HIGH,
                         end_of_speech_sensitivity=genai_types.EndSensitivity.END_SENSITIVITY_HIGH,
-                        silence_duration_ms=800,
+                        silence_duration_ms=settings.vad_silence_ms,
                     )
                 ),
                 tools=tools_decl,
@@ -211,14 +252,21 @@ class TelegentApp:
                 async def connect(handle):
                     nonlocal connection
                     if connection is not None:
-                        await connection.__aexit__(None, None, None)
+                        old = connection
+                        connection = None
+                        await old.__aexit__(None, None, None)
                     config.session_resumption = genai_types.SessionResumptionConfig(handle=handle)
-                    connection = client.aio.live.connect(model=settings.gemini_model, config=config)
-                    return await connection.__aenter__()
+                    candidate = client.aio.live.connect(model=settings.gemini_model, config=config)
+                    ws = await candidate.__aenter__()
+                    connection = candidate
+                    return ws
 
                 async def disconnect():
+                    nonlocal connection
                     if connection is not None:
-                        await connection.__aexit__(None, None, None)
+                        old = connection
+                        connection = None
+                        await old.__aexit__(None, None, None)
 
                 stack.push_async_callback(disconnect)
                 ws = await connect(None)
