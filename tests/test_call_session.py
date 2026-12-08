@@ -248,3 +248,83 @@ async def test_batas_durasi_nol_tidak_memicu_hangup(settings):
     # Tanpa batas: task langsung selesai tanpa menjadwalkan hangup.
     await asyncio.wait_for(session._enforce_max_duration(), timeout=1.0)
     assert session._hangup_task is None
+
+
+async def test_inbound_sender_drains_backlog_in_one_tick(settings):
+    """C2: 50 queued 20 ms chunks drain in one send_audio call (50 * 640 B)."""
+    live = FakeLiveSession()
+    session = make_session(settings=settings, live=live)
+    session._live = live
+    session.state = SessionState.ACTIVE
+    session.is_greeting = False
+
+    chunk = b"\x02\x00" * 320  # 640 B = 20 ms @ 16 kHz
+    for _ in range(50):
+        session.gemini_in_queue.put_nowait(chunk)
+
+    task = asyncio.create_task(session._gemini_sender_worker())
+    try:
+        ok = await _wait(lambda: len(live.audio_sent) >= 2)
+    finally:
+        await _cancel(task)
+
+    assert ok
+    assert session.gemini_in_queue.empty()
+    assert len(live.audio_sent[0]) == 50 * 640
+    assert live.audio_sent[1] == b"\x00" * 640
+
+
+async def test_inbound_sender_caps_burst_at_one_second(settings):
+    """C2: backlog over 50 chunks (~1 s) drains across ticks without blocking forever."""
+    live = FakeLiveSession()
+    session = make_session(settings=settings, live=live)
+    session._live = live
+    session.state = SessionState.ACTIVE
+    session.is_greeting = False
+
+    chunk = b"\x03\x00" * 320
+    for _ in range(70):
+        session.gemini_in_queue.put_nowait(chunk)
+
+    task = asyncio.create_task(session._gemini_sender_worker())
+    try:
+        ok = await _wait(lambda: len(live.audio_sent) >= 2)
+    finally:
+        await _cancel(task)
+
+    assert ok
+    assert len(live.audio_sent[0]) == 50 * 640
+    assert len(live.audio_sent[1]) == 20 * 640
+    assert session.gemini_in_queue.empty()
+
+
+async def test_telegram_audio_sender_uses_prefill_6(settings, monkeypatch):
+    """C3: CallSession uses prefill_frames=6 (60 ms) for outbound cadence."""
+    from telegent.telegram import call_session as cs_mod
+
+    captured: dict = {}
+
+    async def fake_cadence(**kwargs):
+        captured.update(kwargs)
+
+    monkeypatch.setattr(cs_mod, "run_cadence_sender", fake_cadence)
+    session = make_session(settings=settings, live=FakeLiveSession())
+    await session._telegram_audio_sender_worker()
+    assert captured["prefill_frames"] == 6
+
+
+async def test_auto_clear_greeting_gate_is_2s(settings, monkeypatch):
+    """C4: greeting gate timeout is 2.0 s."""
+    from telegent.telegram import call_session as cs_mod
+
+    sleeps: list[float] = []
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    monkeypatch.setattr(cs_mod.asyncio, "sleep", fake_sleep)
+    session = make_session(settings=settings, live=FakeLiveSession())
+    assert session.is_greeting is True
+    await session._auto_clear_greeting()
+    assert sleeps == [2.0]
+    assert session.is_greeting is False

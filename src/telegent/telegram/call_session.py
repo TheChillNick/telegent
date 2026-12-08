@@ -30,6 +30,9 @@ from telegent.protocols import AudioSink, LiveVoiceSession
 INBOUND_FRAME_BYTES = 1920
 # 20 ms @ 16 kHz mono s16le (comfort silence ke Gemini)
 GEMINI_SILENCE_16K = b"\x00" * 640
+MAX_INBOUND_BURST_CHUNKS = 50  # 50 * 20 ms = ~1 s cap per tick
+GREETING_TIMEOUT_SEC = 2.0
+OUTBOUND_PREFILL_FRAMES = 6  # 6 * 10 ms = 60 ms
 
 # Pengakhiran panggilan: tunggu audio jawaban benar-benar habis sebelum menutup.
 HANGUP_QUIET_SEC = 0.5
@@ -188,7 +191,7 @@ class CallSession:
             await self.close()
 
     async def _auto_clear_greeting(self) -> None:
-        await asyncio.sleep(4.0)
+        await asyncio.sleep(GREETING_TIMEOUT_SEC)
         self.finish_greeting()
 
     async def _enforce_max_duration(self) -> None:
@@ -257,12 +260,19 @@ class CallSession:
                     await asyncio.sleep(0.02)
                     continue
 
-                try:
-                    chunk = self.gemini_in_queue.get_nowait()
-                    sent += 1
-                    if sent % 50 == 0:
+                chunks: list[bytes] = []
+                while len(chunks) < MAX_INBOUND_BURST_CHUNKS:
+                    try:
+                        chunks.append(self.gemini_in_queue.get_nowait())
+                    except asyncio.QueueEmpty:
+                        break
+                if chunks:
+                    chunk = b"".join(chunks)
+                    prev_bucket = sent // 50
+                    sent += len(chunks)
+                    if sent // 50 > prev_bucket:
                         self._log.debug("Mengirim %d chunk suara penelpon ke Gemini.", sent)
-                except asyncio.QueueEmpty:
+                else:
                     chunk = GEMINI_SILENCE_16K
 
                 if self._live is not None:
@@ -336,7 +346,7 @@ class CallSession:
             is_active=lambda: self.state == SessionState.ACTIVE,
             frame_bytes=self._settings.tg_frame_bytes,
             interval=0.010,
-            prefill_frames=15,
+            prefill_frames=OUTBOUND_PREFILL_FRAMES,
             logger=self._log,
         )
 
