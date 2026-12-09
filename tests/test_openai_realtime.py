@@ -1,0 +1,210 @@
+import asyncio
+import base64
+import json
+import logging
+import time
+from contextlib import asynccontextmanager
+
+import httpx
+import pytest
+
+from telegent.app import TelegentApp
+from telegent.ai.events import AudioOut, Interrupted, ToolCallEvent, TurnComplete
+from telegent.ai.tools.spec import ToolResponse
+from telegent.config import Settings
+
+
+def settings(**overrides):
+    return Settings(telegram_api_id=1, telegram_api_hash="test", gemini_api_key="test", **overrides)
+
+
+def test_select_engine_env_override_and_persistent_alternate(tmp_path, monkeypatch):
+    from telegent.ai.engine import select_engine
+
+    monkeypatch.delenv("VOICE_ENGINE", raising=False)
+    assert select_engine(settings(session_dir=str(tmp_path))) == "gemini"
+    monkeypatch.setenv("VOICE_ENGINE", "openai")
+    config = settings(session_dir=str(tmp_path))
+    assert select_engine(config) == "openai"
+    override = tmp_path / "voice-engine"
+    override.write_text("gemini\n")
+    assert select_engine(config) == "gemini"
+    override.write_text("unrecognized")
+    assert select_engine(config) == "openai"
+    override.write_text("alternate")
+    assert select_engine(config) == "gemini"
+    assert select_engine(settings(session_dir=str(tmp_path))) == "openai"
+    assert select_engine(config) == "gemini"
+
+
+def test_realtime_tools_match_the_live_registry():
+    app = TelegentApp(settings(kai_api_base="http://localhost/api"))
+    declarations = app.tools.realtime_declarations()
+    assert {tool["name"] for tool in declarations} == set(app.tools.specs)
+    for tool in declarations:
+        spec = app.tools.specs[tool["name"]]
+        assert tool == {"type": "function", "name": spec.name,
+                        "description": spec.description, "parameters": spec.parameters_json_schema}
+
+
+class FakeSocket:
+    def __init__(self, events):
+        self.events = iter(events)
+        self.sent = []
+
+    async def send(self, raw):
+        self.sent.append(json.loads(raw))
+
+    async def close(self):
+        pass
+
+    async def recv(self):
+        return json.dumps(next(self.events))
+
+    async def __aiter__(self):
+        for event in self.events:
+            yield json.dumps(event)
+
+
+class FakeMeter:
+    def __init__(self):
+        self.reports = []
+
+    def report(self, response_id, usage):
+        self.reports.append((response_id, usage))
+
+
+async def test_realtime_events_audio_barge_in_usage_tool_and_error(caplog):
+    from telegent.ai.openai_realtime import OpenAIRealtimeSession, RealtimeError
+
+    audio = b"\x01\x00" * 480
+    usage = {"input_tokens": 10, "output_tokens": 20}
+    socket = FakeSocket([
+        {"type": "response.created", "response": {"id": "resp_1"}},
+        {"type": "response.output_audio.delta", "item_id": "item_1", "response_id": "resp_1",
+         "content_index": 0, "delta": base64.b64encode(audio).decode()},
+        {"type": "input_audio_buffer.speech_started"},
+        {"type": "response.output_audio.delta", "item_id": "item_1", "response_id": "resp_1",
+         "content_index": 0, "delta": base64.b64encode(audio).decode()},
+        {"type": "response.done", "response": {"id": "resp_1", "status": "cancelled", "usage": usage}},
+        {"type": "input_audio_buffer.speech_stopped"},
+        {"type": "response.created", "response": {"id": "resp_2"}},
+        {"type": "response.done", "response": {"id": "resp_2", "status": "completed", "usage": usage, "output": [
+            {"type": "function_call", "status": "completed", "call_id": "call_1", "name": "check_task",
+             "arguments": '{"identifier":"MOU-1"}'}]}},
+        {"type": "error", "error": {"message": "opaque-private-upstream-message"}},
+    ])
+    meter = FakeMeter()
+    live = OpenAIRealtimeSession(socket, meter)
+    await live.send_audio(audio)
+    assert base64.b64decode(socket.sent.pop()["audio"]) == audio
+    events = live.events()
+    event = await anext(events)
+    assert isinstance(event, AudioOut)
+    assert event.pcm24k == audio
+    event.playback.played_bytes = 480
+    assert isinstance(await anext(events), Interrupted)
+    assert isinstance(await anext(events), TurnComplete)
+    assert socket.sent.pop() == {"type": "conversation.item.truncate", "item_id": "item_1",
+                                 "content_index": 0, "audio_end_ms": 10}
+    assert isinstance(await anext(events), TurnComplete)
+    assert await anext(events) == ToolCallEvent("call_1", "check_task", {"identifier": "MOU-1"})
+    await live.send_tool_response([ToolResponse("call_1", "check_task", {"output": 1})])
+    assert socket.sent == [
+        {"type": "conversation.item.create", "item": {"type": "function_call_output",
+                                                      "call_id": "call_1", "output": '{"output": 1}'}},
+        {"type": "response.create"},
+    ]
+    assert meter.reports == [("resp_1", usage), ("resp_2", usage)]
+    with pytest.raises(RealtimeError, match="OpenAI Realtime server error") as caught:
+        await anext(events)
+    assert "opaque-private-upstream-message" not in str(caught.value) + caplog.text
+
+
+async def test_factory_uses_only_ephemeral_secret_and_reports_usage_asynchronously(monkeypatch):
+    from telegent.ai import openai_realtime as realtime
+
+    requests = []
+    model = "gpt-realtime-2.1"
+    socket = FakeSocket([
+        {"type": "session.created"},
+        {"type": "session.updated", "session": {"model": model, "audio": {"output": {"voice": "cedar"}}}},
+        {"type": "response.done", "response": {"id": "resp_1", "status": "completed",
+                                               "usage": {"input_tokens": 1, "output_tokens": 2}}},
+    ])
+
+    def handle(request):
+        requests.append((request, json.loads(request.content)))
+        if request.url.path.endswith("client_secrets"):
+            return httpx.Response(200, json={"value": "ek_test", "session_id": "meter-session",
+                                              "expires_at": int(time.time()) + 30,
+                                              "model": model, "voice": "cedar"})
+        return httpx.Response(200, json={"continue": True})
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(realtime.httpx, "AsyncClient",
+                        lambda **kwargs: client(transport=httpx.MockTransport(handle), **kwargs))
+
+    @asynccontextmanager
+    async def connect(url, *, subprotocols, **_kwargs):
+        assert url == f"wss://api.openai.com/v1/realtime?model={model}"
+        assert subprotocols == ["realtime", "openai-insecure-api-key.ek_test"]
+        yield socket
+
+    monkeypatch.setattr(realtime, "connect", connect)
+    config = settings(kai_api_base="http://127.0.0.1:8452/api",
+                      kai_api_token="test-voice-token", openai_realtime_model=model)
+    app = TelegentApp(config)
+    async with realtime.openai_realtime_factory(config, app.tools, logging.getLogger("test"))() as live:
+        await live.send_greeting("Kai, poslouchám.")
+        assert [type(event) async for event in live.events()] == [TurnComplete]
+    assert socket.sent[0] == {"type": "session.update", "session": {
+        "type": "realtime", "tools": app.tools.realtime_declarations()}}
+    assert "GPT verze" in socket.sent[1]["item"]["content"][0]["text"]
+    assert [request.url.path for request, _ in requests] == [
+        "/api/realtime/client_secrets", "/api/realtime/usage", "/api/realtime/finish",
+    ]
+    assert all(request.headers["Authorization"] == "Bearer test-voice-token" for request, _ in requests)
+    assert requests[1][1] == {"session_id": "meter-session", "response_id": "resp_1",
+                              "usage": {"input_tokens": 1, "output_tokens": 2}}
+    assert requests[2][1]["connected"] is True
+
+
+async def test_mint_has_a_total_deadline(monkeypatch):
+    from telegent.ai import openai_realtime as realtime
+
+    async def no_response(_request):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(realtime, "MINT_TIMEOUT", 0.01)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(no_response)) as http:
+        meter = realtime.RealtimeMeter(http, "http://127.0.0.1/api", logging.getLogger("test"))
+        with pytest.raises(realtime.RealtimeError, match="mint refused or unavailable"):
+            await asyncio.wait_for(meter.mint(), 1)
+
+
+@pytest.mark.parametrize("engine", ["gemini", "openai"])
+async def test_gemini_default_and_failed_openai_follow_existing_factory(tmp_path, monkeypatch, caplog, engine):
+    import telegent.app as app_module
+
+    calls = []
+
+    @asynccontextmanager
+    async def gemini(*_args):
+        calls.append("gemini")
+        yield "gemini session"
+
+    @asynccontextmanager
+    async def openai(*_args):
+        calls.append("openai")
+        raise TimeoutError("private-mint-body")
+        yield
+
+    app = TelegentApp(settings(session_dir=str(tmp_path), voice_engine=engine))
+    monkeypatch.setattr(app, "_live_factory", lambda *_args: gemini)
+    monkeypatch.setattr(app_module, "openai_realtime_factory", lambda *_args: openai)
+    async with app._incoming_live_factory(1, logging.getLogger("test"))() as live:
+        assert live == "gemini session"
+    assert calls == (["gemini"] if engine == "gemini" else ["openai", "gemini"])
+    assert "private-mint-body" not in caplog.text
+    assert caplog.text.count("using Gemini") == (engine == "openai")
