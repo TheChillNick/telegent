@@ -3,7 +3,7 @@ import base64
 import json
 import logging
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 
 import httpx
 import pytest
@@ -181,6 +181,37 @@ async def test_mint_has_a_total_deadline(monkeypatch):
         meter = realtime.RealtimeMeter(http, "http://127.0.0.1/api", logging.getLogger("test"))
         with pytest.raises(realtime.RealtimeError, match="mint refused or unavailable"):
             await asyncio.wait_for(meter.mint(), 1)
+
+
+async def test_call_session_uses_24khz_input_and_drops_an_interrupted_playback_frame():
+    from telegent.ai.openai_realtime import OpenAIRealtimeSession, Playback, RealtimeAudio
+    from telegent.ai.tools.registry import ToolRegistry
+    from telegent.telegram.call_session import CallSession, SessionState
+
+    frames = []
+
+    class Sink:
+        async def send_frame(self, frame):
+            frames.append(frame)
+
+    live = OpenAIRealtimeSession(FakeSocket([]), FakeMeter())
+    call = CallSession(user_id=1, call_id=2, access_hash=3, sink=Sink(),
+                       live_factory=lambda: nullcontext(live), tools=ToolRegistry(), settings=settings(),
+                       logger=logging.getLogger("test"))
+    call._live = live
+    call.set_state(SessionState.ACTIVE)
+    call.handle_incoming_telegram_pcm(b"\x01\x00" * 960)
+    assert call.gemini_in_queue.get_nowait() == b"\x01\x00" * 480
+
+    playback = Playback("item_1", 0, generated_bytes=960)
+    await call._enqueue_realtime_audio(RealtimeAudio(b"\x01\x00" * 480, playback))
+    await call._send_realtime_frame(call.tg_out_queue.get_nowait())
+    assert playback.played_bytes == 480
+    held = call.tg_out_queue.get_nowait()
+    playback.interrupted = True
+    await call._send_realtime_frame(held)
+    assert playback.played_bytes == 480
+    assert frames == [b"\x01\x00" * 480, bytes(960)]
 
 
 @pytest.mark.parametrize("engine", ["gemini", "openai"])

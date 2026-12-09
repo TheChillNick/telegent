@@ -1,6 +1,5 @@
 """Resolve the voice engine for one accepted incoming call."""
 
-import fcntl
 import os
 from pathlib import Path
 from typing import Literal
@@ -19,6 +18,8 @@ def select_engine(settings: Settings) -> Literal["gemini", "openai"]:
         return "openai" if override == "openai" else "gemini"
     if override != "alternate" and mode != "alternate":
         return "openai" if mode == "openai" else "gemini"
+
+    import fcntl  # The Kai server runs on Linux. Keep other modes portable.
 
     data.mkdir(parents=True, exist_ok=True)
     state = data / "voice-engine.next"

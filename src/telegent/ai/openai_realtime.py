@@ -166,9 +166,14 @@ class OpenAIRealtimeSession:
     async def _reply_when_idle(self) -> None:
         if (self._tool_reply and not self._active_response and not self._awaiting_response
                 and not self._caller_speaking and not self._tools_pending):
-            await self._send(type="response.create")
             self._awaiting_response = True
             self._tool_reply = False
+            try:
+                await self._send(type="response.create")
+            except RealtimeError:
+                self._awaiting_response = False
+                self._tool_reply = True
+                raise
 
     async def send_tool_response(self, responses: Sequence[ToolResponse]) -> None:
         async with self._send_lock:
