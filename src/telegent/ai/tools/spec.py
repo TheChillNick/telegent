@@ -24,6 +24,8 @@ class ToolContext:
     hangup: Callable[[], None] | None = None
     # Remember a task created in this call, so only its events are spoken later.
     track_task: Callable[[str], None] | None = None
+    # Outgoing calls only: False until the callee has spoken; write tools are refused meanwhile.
+    may_write: Callable[[], bool] | None = None
 
 
 @dataclass

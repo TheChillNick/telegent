@@ -98,6 +98,7 @@ class CallSession:
                           if self.outgoing else logger)
         self.opening_text = opening_text[:1000] if opening_text is not None else None
         self.outgoing_result: asyncio.Future[str] | None = None
+        self._callee_spoke = False
 
         self.state = SessionState.INCOMING_CALL
         self.gemini_in_queue: asyncio.Queue = asyncio.Queue(maxsize=150)
@@ -362,6 +363,8 @@ class CallSession:
                     for frame in self._outbound_framer.push(pcm48):
                         await self._enqueue_outbound(frame)
                 elif isinstance(event, TranscriptIn):
+                    if event.text.strip():
+                        self._callee_spoke = True
                     if not self.outgoing:
                         self._log.info("[Penelpon] %s", event.text)
                     self._note_caller_activity()
@@ -461,6 +464,7 @@ class CallSession:
             logger=self._tool_log,
             hangup=self.schedule_hangup,
             track_task=self.track_task,
+            may_write=(lambda: self._callee_spoke) if self.outgoing else None,
         )
         try:
             result = await self._tools.execute(ctx, request)
