@@ -44,7 +44,7 @@ def _load_owner_memory(path: str, *, max_bytes: int = KAI_MEMORY_MAX_BYTES, log:
         return ""
     except OSError as exc:
         if log is not None:
-            log.warning("Gagal membaca file memori '%s': %s", cleaned, exc)
+            log.warning("Gagal membaca file memori: %s", type(exc).__name__)
         return ""
     return raw.decode("utf-8", errors="ignore").strip()
 
