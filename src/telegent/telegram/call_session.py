@@ -6,6 +6,7 @@ import asyncio
 import logging
 import time
 from contextlib import AbstractAsyncContextManager
+from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Awaitable, Callable, Optional
 
@@ -19,11 +20,12 @@ from telegent.ai.events import (
     TranscriptOut,
     TurnComplete,
 )
+from telegent.ai.openai_realtime import MAX_REALTIME_SECONDS, OpenAIRealtimeSession, Playback, RealtimeAudio
 from telegent.ai.tools.registry import ToolRegistry
 from telegent.ai.tools.spec import ToolContext, ToolRequest
 from telegent.audio.cadence import Cadence, run_cadence_sender
 from telegent.audio.framing import PcmFramer
-from telegent.audio.resampler import pcm24k_to_pcm48k, pcm48k_to_pcm16k
+from telegent.audio.resampler import pcm24k_to_pcm48k, pcm48k_to_pcm16k, pcm48k_to_pcm24k
 from telegent.config import Settings
 from telegent.protocols import AudioSink, LiveVoiceSession
 
@@ -31,6 +33,7 @@ from telegent.protocols import AudioSink, LiveVoiceSession
 INBOUND_FRAME_BYTES = 1920
 # 20 ms @ 16 kHz mono s16le (comfort silence ke Gemini)
 GEMINI_SILENCE_16K = b"\x00" * 640
+REALTIME_SILENCE_24K = b"\x00" * 960
 MAX_INBOUND_BURST_CHUNKS = 50  # 50 * 20 ms = ~1 s cap per tick
 GREETING_TIMEOUT_SEC = 2.0
 OUTBOUND_PREFILL_FRAMES = 6  # 6 * 10 ms = 60 ms
@@ -47,6 +50,12 @@ IDLE_AI_QUIET_SEC = 1.5
 IDLE_FAREWELL_MIN_WAIT = 6.0
 
 LiveFactory = Callable[[], AbstractAsyncContextManager[LiveVoiceSession]]
+
+
+@dataclass(frozen=True)
+class RealtimeFrame:
+    data: bytes
+    playback: Playback
 
 
 class SessionState(Enum):
@@ -106,6 +115,7 @@ class CallSession:
 
         self._inbound_framer = PcmFramer(INBOUND_FRAME_BYTES)
         self._outbound_framer = PcmFramer(settings.tg_frame_bytes)
+        self._outbound_playback: Playback | None = None
         self._tasks: list[asyncio.Task] = []
         self._tool_tasks: dict[str, asyncio.Task] = {}
         self._tool_names: dict[str, str] = {}
@@ -119,6 +129,7 @@ class CallSession:
         # Pengakhiran panggilan oleh AI (tool end_call) / watchdog anti-idle.
         self._hangup_task: Optional[asyncio.Task] = None
         self._hangup_scheduled = False
+        self._hangup_immediate = False
         self._hangup_started = 0.0
         self._hangup_min_wait = 0.0
         self._connected_at: Optional[float] = None
@@ -163,6 +174,7 @@ class CallSession:
         """Kosongkan audio keluar saat barge-in."""
         dropped = 0
         self._outbound_framer.clear()
+        self._outbound_playback = None
         while not self.tg_out_queue.empty():
             try:
                 self.tg_out_queue.get_nowait()
@@ -208,6 +220,8 @@ class CallSession:
                     await live.send_greeting(prompt)
                 except Exception as exc:  # noqa: BLE001
                     self._log.warning("Gagal mengirim sapaan awal: %s", self._reason(exc))
+                    if isinstance(live, OpenAIRealtimeSession):
+                        self.schedule_hangup()
 
                 self._tasks.append(asyncio.create_task(self._gemini_sender_worker()))
                 self._tasks.append(asyncio.create_task(self._gemini_receiver_worker()))
@@ -239,10 +253,26 @@ class CallSession:
     async def _enforce_max_duration(self) -> None:
         """Akhiri panggilan secara paksa setelah `max_call_duration` detik."""
         limit = self._settings.max_call_duration
-        if limit <= 0:
+        realtime = self._live if isinstance(self._live, OpenAIRealtimeSession) else None
+        if realtime is not None:
+            limit = min(limit or MAX_REALTIME_SECONDS, MAX_REALTIME_SECONDS)
+        elif limit <= 0:
             return
         try:
-            await asyncio.sleep(limit)
+            if realtime is None:
+                await asyncio.sleep(limit)
+            else:
+                await asyncio.wait_for(realtime.wait_for_budget_stop(), timeout=limit)
+                self._log.warning("OpenAI Realtime meter requested call closure.")
+                # Budget spent or usage unaccounted: no farewell, no further paid audio.
+                try:
+                    await realtime.stop()
+                except Exception:  # noqa: BLE001
+                    self._log.warning("OpenAI Realtime turn could not be cancelled; hanging up.")
+                self.schedule_hangup(immediate=True)
+                return
+        except asyncio.TimeoutError:
+            pass
         except asyncio.CancelledError:
             return
         if self.state == SessionState.ACTIVE and not self._closing:
@@ -292,6 +322,10 @@ class CallSession:
             self._outbound_framer.clear()
             self.pending_signaling.clear()
             self.flush_outbound()
+        live_task = self._live_task
+        if live_task is not None and live_task is not current and isinstance(self._live, OpenAIRealtimeSession):
+            # Let the Realtime session report its usage and elapsed time before the media stops.
+            await asyncio.gather(live_task, return_exceptions=True)
 
     async def _stop_media(self) -> None:
         if self._on_stop is None:
@@ -315,10 +349,11 @@ class CallSession:
     async def _gemini_sender_worker(self) -> None:
         """Kirim suara penelpon (dengan comfort silence) ke Gemini secara kontinu."""
         cadence = Cadence(0.020)
+        realtime = isinstance(self._live, OpenAIRealtimeSession)
         sent = 0
         try:
             while self.state == SessionState.ACTIVE:
-                if self.is_greeting:
+                if self.is_greeting and not realtime:
                     self._drain_queue(self.gemini_in_queue)
                     cadence.reset()
                     await asyncio.sleep(0.02)
@@ -337,7 +372,7 @@ class CallSession:
                     if sent // 50 > prev_bucket:
                         self._log.debug("Mengirim %d chunk suara penelpon ke Gemini.", sent)
                 else:
-                    chunk = GEMINI_SILENCE_16K
+                    chunk = REALTIME_SILENCE_24K if realtime else GEMINI_SILENCE_16K
 
                 if self._live is not None:
                     try:
@@ -345,7 +380,9 @@ class CallSession:
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:  # noqa: BLE001
-                        self._log.warning("Gagal mengirim audio ke Gemini: %s", self._reason(exc))
+                        self._log.warning("Gagal mengirim audio ke sesi suara: %s", self._reason(exc))
+                        if realtime:
+                            self.schedule_hangup()
                         break
                 await cadence.wait(0.1)
         except asyncio.CancelledError:
@@ -354,11 +391,14 @@ class CallSession:
     async def _gemini_receiver_worker(self) -> None:
         if self._live is None:
             return
+        realtime = isinstance(self._live, OpenAIRealtimeSession)
         try:
             async for event in self._live.events():
                 if self.state != SessionState.ACTIVE:
                     break
-                if isinstance(event, AudioOut):
+                if isinstance(event, RealtimeAudio):
+                    await self._enqueue_realtime_audio(event)
+                elif isinstance(event, AudioOut):
                     pcm48 = pcm24k_to_pcm48k(event.pcm24k)
                     for frame in self._outbound_framer.push(pcm48):
                         await self._enqueue_outbound(frame)
@@ -373,7 +413,7 @@ class CallSession:
                         self._log.info("[AI] %s", event.text)
                 elif isinstance(event, Interrupted):
                     self._note_caller_activity()
-                    if not self.is_greeting:
+                    if realtime or not self.is_greeting:
                         self.flush_outbound()
                 elif isinstance(event, ToolCallEvent):
                     self._spawn_tool(event)
@@ -383,12 +423,29 @@ class CallSession:
                     self._last_output_activity = time.monotonic()
                     if self.is_greeting:
                         self.finish_greeting()
+            if realtime:
+                self.schedule_hangup()
         except asyncio.CancelledError:
             pass
         except Exception as exc:  # noqa: BLE001
-            self._error("Kesalahan penerima Gemini", exc)
+            self._error("Kesalahan penerima sesi suara", exc)
+            if realtime:
+                self.schedule_hangup()
 
-    async def _enqueue_outbound(self, frame: bytes) -> None:
+    async def _enqueue_realtime_audio(self, event: RealtimeAudio) -> None:
+        if self._outbound_playback is not event.playback:
+            self._outbound_framer.clear()
+            self._outbound_playback = event.playback
+        if event.pcm24k:
+            chunk = pcm24k_to_pcm48k(event.pcm24k)
+        elif self._outbound_framer.pending:
+            chunk = bytes(self._settings.tg_frame_bytes - self._outbound_framer.pending)
+        else:
+            return
+        for frame in self._outbound_framer.push(chunk):
+            await self._enqueue_outbound(RealtimeFrame(frame, event.playback))
+
+    async def _enqueue_outbound(self, frame: bytes | RealtimeFrame) -> None:
         self._last_output_activity = time.monotonic()
         queue = self.tg_out_queue
         if not queue.full():
@@ -408,16 +465,29 @@ class CallSession:
                 pass
 
     async def _telegram_audio_sender_worker(self) -> None:
+        realtime = isinstance(self._live, OpenAIRealtimeSession)
         await run_cadence_sender(
             sink=self._sink,
             source=self.tg_out_queue,
             is_active=lambda: self.state == SessionState.ACTIVE,
             frame_bytes=self._settings.tg_frame_bytes,
             interval=0.010,
-            prefill_frames=OUTBOUND_PREFILL_FRAMES,
+            prefill_frames=1 if realtime else OUTBOUND_PREFILL_FRAMES,
+            send=self._send_realtime_frame if realtime else None,
             logger=self._log,
             reason=self._reason,
         )
+
+    async def _send_realtime_frame(self, frame: bytes | RealtimeFrame) -> None:
+        if isinstance(frame, bytes):
+            await self._sink.send_frame(frame)
+        elif frame.playback.interrupted:
+            # The cadence loop may already hold one frame when speech starts.
+            await self._sink.send_frame(bytes(len(frame.data)))
+        else:
+            await self._sink.send_frame(frame.data)
+            frame.playback.played_bytes = min(frame.playback.generated_bytes,
+                                              frame.playback.played_bytes + len(frame.data) // 2)
 
     # --------------------------------------------------------------- input media
     def handle_incoming_telegram_pcm(self, pcm_bytes: bytes) -> None:
@@ -428,15 +498,16 @@ class CallSession:
         if self.inbound_frame_count == 1:
             self._log.info("Audio pertama dari penelpon diterima.")
 
+        resample = pcm48k_to_pcm24k if isinstance(self._live, OpenAIRealtimeSession) else pcm48k_to_pcm16k
         for chunk48 in self._inbound_framer.push(pcm_bytes):
-            chunk16 = pcm48k_to_pcm16k(chunk48)
+            chunk = resample(chunk48)
             if self.gemini_in_queue.full():
                 try:
                     self.gemini_in_queue.get_nowait()
                 except asyncio.QueueEmpty:
                     pass
             try:
-                self.gemini_in_queue.put_nowait(chunk16)
+                self.gemini_in_queue.put_nowait(chunk)
             except asyncio.QueueFull:
                 pass
 
@@ -504,13 +575,19 @@ class CallSession:
             task.cancel()
 
     # --------------------------------------------------------------- hangup
-    def schedule_hangup(self, min_wait: float = 0.0) -> None:
+    def schedule_hangup(self, min_wait: float = 0.0, *, immediate: bool = False) -> None:
         """Jadwalkan pengakhiran panggilan setelah audio jawaban selesai diputar.
 
         `min_wait` memberi tenggang minimal (detik) sebelum panggilan ditutup —
         dipakai saat kita minta AI mengucapkan pamitan lebih dulu. Sinkron: aman
         dipanggil dari handler tool (tidak memblokir penerimaan).
+
+        `immediate` drops queued audio and skips the drain, also for a hangup that
+        is already waiting (budget stop during a farewell).
         """
+        if immediate and not self._closing:
+            self._hangup_immediate = True
+            self.flush_outbound()
         if self._hangup_scheduled or self._closing:
             return
         self._hangup_scheduled = True
@@ -528,7 +605,7 @@ class CallSession:
         # (agar kalimat pamitan & lanjutan model tidak terpotong), dan minimal
         # `min_wait` sejak penjadwalan.
         deadline = time.monotonic() + HANGUP_MAX_WAIT
-        while time.monotonic() < deadline:
+        while time.monotonic() < deadline and not self._hangup_immediate:
             now = time.monotonic()
             idle = now - self._last_output_activity
             waited = now - self._hangup_started
@@ -622,6 +699,10 @@ class CallSession:
             while self.state == SessionState.ACTIVE:
                 await asyncio.sleep(IDLE_CHECK_INTERVAL)
                 if self.is_greeting:
+                    continue
+                if isinstance(self._live, OpenAIRealtimeSession) and self._live.caller_speaking:
+                    # Realtime reports speech start and stop only, with no transcripts.
+                    self._note_caller_activity()
                     continue
 
                 now = time.monotonic()

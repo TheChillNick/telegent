@@ -46,6 +46,13 @@ class ToolRegistry:
             )
         return [genai_types.Tool(function_declarations=declarations)]
 
+    def realtime_declarations(self) -> list[dict[str, Any]]:
+        return [
+            {"type": "function", "name": spec.name, "description": spec.description,
+             "parameters": spec.parameters_json_schema}
+            for spec in self._specs.values()
+        ]
+
     async def execute(self, ctx: ToolContext, request: ToolRequest) -> ToolResponse:
         """Jalankan tool; selalu mengembalikan ToolResponse (error tidak dilempar)."""
         spec = self._specs.get(request.name)

@@ -16,7 +16,9 @@ from pyrogram import Client
 from pyrogram.handlers import RawUpdateHandler
 from pyrogram.raw import functions, types
 
+from telegent.ai.engine import select_engine
 from telegent.ai.live_session import GeminiLiveSession
+from telegent.ai.openai_realtime import openai_realtime_factory
 from telegent.ai.tools.builtin import default_tools
 from telegent.ai.tools.kai import KaiTools
 from telegent.ai.tools.registry import ToolRegistry
@@ -24,7 +26,7 @@ from telegent.config import Settings
 from telegent.logging_setup import call_logger, error_label, get_logger
 from telegent.rate_limit import CallRateLimiter
 from telegent.outbox import Outbox
-from telegent.telegram.call_session import CallSession, SessionState
+from telegent.telegram.call_session import CallSession, LiveFactory, SessionState
 from telegent.telegram.media import NtgAudioSink, external_audio_media
 from telegent.telegram.signaling import SignalingService, to_ntg_rtc_server, to_tg_protocol
 
@@ -342,6 +344,29 @@ class TelegentApp:
 
         return factory
 
+    def _incoming_live_factory(self, user_id: int, log) -> LiveFactory:
+        gemini = self._live_factory(user_id, log)
+        try:
+            engine = select_engine(self.settings)
+        except OSError:
+            log.warning("Voice engine state unavailable; using Gemini.")
+            return gemini
+        if engine == "gemini":
+            return gemini
+
+        @asynccontextmanager
+        async def factory():
+            async with AsyncExitStack() as stack:
+                try:
+                    realtime = openai_realtime_factory(self.settings, self.tools, log)
+                    live = await stack.enter_async_context(realtime())
+                except Exception:
+                    log.warning("OpenAI Realtime setup failed; using Gemini.")
+                    live = await stack.enter_async_context(gemini())
+                yield live
+
+        return factory
+
     def _start_outbox_watcher(self) -> None:
         if self.settings.kai_outbox_dir:
             self._outbox_task = asyncio.create_task(self._watch_outbox(), name="kai-outbox")
@@ -566,7 +591,7 @@ class TelegentApp:
             call_id=call.id,
             access_hash=call.access_hash,
             sink=NtgAudioSink(self.ntg, user_id),
-            live_factory=self._live_factory(user_id, log),
+            live_factory=self._incoming_live_factory(user_id, log),
             tools=self.tools,
             settings=self.settings,
             logger=log,
@@ -637,7 +662,7 @@ class TelegentApp:
 
             if session._closing:
                 return
-            log.info("Media P2P terhubung; membuka sesi Gemini.")
+            log.info("Media P2P terhubung; membuka sesi suara.")
             session.start()
             self._outcome(session, "answered")
         except Exception as exc:  # noqa: BLE001
