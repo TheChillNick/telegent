@@ -43,6 +43,8 @@ EVENT_POLL_INTERVAL = 0.2
 # Pengakhiran panggilan: tunggu audio jawaban benar-benar habis sebelum menutup.
 HANGUP_QUIET_SEC = 0.5
 HANGUP_MAX_WAIT = 15.0
+# Realtime teardown: 0.75 s final usage + 1 s socket close + meter drain (3.5 s) and finish (3 s).
+REALTIME_CLEANUP_SEC = 10.0
 
 # Anti-idle: konfirmasi bila penelpon diam, lalu akhiri bila tetap tidak ada respons.
 IDLE_CHECK_INTERVAL = 0.5
@@ -284,18 +286,23 @@ class CallSession:
         if self._closing:
             return
         self._closing = True
+        current = asyncio.current_task()
         try:
             await self._close_tasks()
         finally:
             try:
                 # Always unregister, even if close() is cancelled while tasks die.
                 await self._stop_media()
+                await self._finish_realtime(current)
             finally:
+                live_task = self._live_task
+                if live_task is not None and live_task is not current and not live_task.done():
+                    # close() was cancelled before the Realtime cleanup ran: do not leave it behind.
+                    live_task.cancel()
                 self.set_state(SessionState.IDLE)
 
     async def _close_tasks(self) -> None:
         self.set_state(SessionState.ENDING)
-        self._ending.set()
 
         current = asyncio.current_task()
 
@@ -313,8 +320,12 @@ class CallSession:
                 await asyncio.gather(*cancellable, return_exceptions=True)
         finally:
             self._tasks.clear()
-            if self._live_task is not None and self._live_task is not current:
-                self._live_task.cancel()
+            # Wake _run_live only now: the receiver has stopped, so the Realtime cleanup
+            # reads the socket alone.
+            self._ending.set()
+            live_task = self._live_task if self._live_task is not current else None
+            if live_task is not None and not isinstance(self._live, OpenAIRealtimeSession):
+                live_task.cancel()
             if self._hangup_task is not None and self._hangup_task is not current:
                 self._hangup_task.cancel()
 
@@ -322,10 +333,6 @@ class CallSession:
             self._outbound_framer.clear()
             self.pending_signaling.clear()
             self.flush_outbound()
-        live_task = self._live_task
-        if live_task is not None and live_task is not current and isinstance(self._live, OpenAIRealtimeSession):
-            # Let the Realtime session report its usage and elapsed time before the media stops.
-            await asyncio.gather(live_task, return_exceptions=True)
 
     async def _stop_media(self) -> None:
         if self._on_stop is None:
@@ -344,6 +351,19 @@ class CallSession:
         error = None if task.cancelled() else task.exception()
         if error is not None:
             self._log.warning("Gagal menghentikan media: %s", self._reason(error))
+
+    async def _finish_realtime(self, current: asyncio.Task | None) -> None:
+        live_task = self._live_task if self._live_task is not current else None
+        if live_task is None or live_task.done() or not isinstance(self._live, OpenAIRealtimeSession):
+            return
+        # Let the bounded cleanup finish: cancel the turn in flight, collect its
+        # usage, report the call to the meter. Cancelling it loses paid usage.
+        try:
+            await asyncio.wait_for(asyncio.shield(live_task), REALTIME_CLEANUP_SEC)
+        except asyncio.TimeoutError:
+            self._log.warning("OpenAI Realtime cleanup took too long; cancelling it.")
+            live_task.cancel()
+            await asyncio.gather(live_task, return_exceptions=True)
 
     # --------------------------------------------------------------- workers
     async def _gemini_sender_worker(self) -> None:

@@ -361,3 +361,57 @@ async def test_idle_watchdog_treats_ongoing_realtime_speech_as_caller_activity(m
     finally:
         watchdog.cancel()
         await asyncio.gather(watchdog, return_exceptions=True)
+
+
+async def test_hanging_up_mid_reply_still_reports_the_final_usage():
+    from telegent.ai.openai_realtime import OpenAIRealtimeSession
+    from telegent.ai.tools.registry import ToolRegistry
+    from telegent.telegram.call_session import CallSession, SessionState
+
+    usage = {"input_tokens": 3, "output_tokens": 40}
+
+    class SlowCancelSocket(FakeSocket):
+        """The final response.done arrives 0.2 s after response.cancel, inside the 0.75 s window."""
+
+        def __init__(self):
+            super().__init__([])
+            self.cancelled = asyncio.Event()
+
+        async def send(self, raw):
+            await super().send(raw)
+            if json.loads(raw)["type"] == "response.cancel":
+                self.cancelled.set()
+
+        async def __aiter__(self):
+            await self.cancelled.wait()
+            await asyncio.sleep(0.2)
+            yield json.dumps({"type": "response.done",
+                              "response": {"id": "resp_1", "status": "cancelled", "usage": usage}})
+
+    class Sink:
+        async def send_frame(self, _frame):
+            pass
+
+    meter = FakeMeter()
+    meter.budget_exhausted = asyncio.Event()
+    live = OpenAIRealtimeSession(SlowCancelSocket(), meter)
+    live._active_response = "resp_1"  # Kai is mid-reply when the call ends
+
+    @asynccontextmanager
+    async def factory():
+        try:
+            yield live
+        finally:
+            await live.close()
+
+    call = CallSession(user_id=1, call_id=2, access_hash=3, sink=Sink(), live_factory=factory,
+                       tools=ToolRegistry(), settings=settings(idle_enabled=False),
+                       logger=logging.getLogger("test"))
+    call.start()
+    for _ in range(100):
+        if call.state == SessionState.ACTIVE and len(call._tasks) >= 4:
+            break
+        await asyncio.sleep(0.01)
+    await asyncio.wait_for(call.close(), 5)
+    assert meter.reports == [("resp_1", usage)]
+    assert call._live_task.done()
