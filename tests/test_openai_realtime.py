@@ -415,3 +415,45 @@ async def test_hanging_up_mid_reply_still_reports_the_final_usage():
     await asyncio.wait_for(call.close(), 5)
     assert meter.reports == [("resp_1", usage)]
     assert call._live_task.done()
+
+
+async def _feed(live, event):
+    return [item async for item in live._events(event)]
+
+
+async def test_reply_request_rejected_because_a_vad_turn_won_the_race_is_sent_again():
+    from telegent.ai.openai_realtime import OpenAIRealtimeSession
+
+    usage = {"input_tokens": 1, "output_tokens": 2}
+    socket = FakeSocket([])
+    live = OpenAIRealtimeSession(socket, FakeMeter())
+    live._tools_pending.add("call_1")
+    await _feed(live, {"type": "input_audio_buffer.speech_started"})
+    await _feed(live, {"type": "input_audio_buffer.speech_stopped"})
+    # The tool finishes before the VAD turn's response.created reaches us.
+    await live.send_tool_response([ToolResponse("call_1", "check_task", {"output": 1})])
+    assert socket.sent == [TOOL_OUTPUT_CREATE, {"type": "response.create"}]
+    await _feed(live, {"type": "response.created", "response": {"id": "resp_vad"}})
+    await _feed(live, TOOL_OUTPUT_ADDED)
+    await _feed(live, {"type": "error", "error": {"code": "conversation_already_has_active_response"}})
+    await _feed(live, {"type": "response.done", "response": {"id": "resp_vad", "status": "completed",
+                                                             "usage": usage}})
+    assert socket.sent[2:] == [{"type": "response.create"}]
+    await _feed(live, {"type": "response.created", "response": {"id": "resp_tool"}})
+    await _feed(live, {"type": "response.done", "response": {"id": "resp_tool", "status": "completed",
+                                                             "usage": usage}})
+    assert socket.sent[3:] == []
+
+
+async def test_reply_requests_are_capped_when_the_input_echo_is_not_recognized():
+    from telegent.ai.openai_realtime import MAX_REPLY_REQUESTS, OpenAIRealtimeSession
+
+    usage = {"input_tokens": 1, "output_tokens": 2}
+    socket = FakeSocket([])
+    live = OpenAIRealtimeSession(socket, FakeMeter())
+    await live.send_prompt("Ahoj")
+    for index in range(4):
+        await _feed(live, {"type": "response.created", "response": {"id": f"resp_{index}"}})
+        await _feed(live, {"type": "response.done", "response": {"id": f"resp_{index}",
+                                                                 "status": "completed", "usage": usage}})
+    assert sum(event["type"] == "response.create" for event in socket.sent) == MAX_REPLY_REQUESTS
