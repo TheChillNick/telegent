@@ -24,6 +24,7 @@ from telegent.config import Settings
 MAX_REALTIME_SECONDS = 59 * 60  # The upstream session expires after 60 minutes.
 MINT_TIMEOUT = 5.0
 PCM_BYTES_PER_MS = 48  # 24 kHz, s16le mono
+MAX_REPLY_REQUESTS = 2  # first request + one retry after a VAD turn rejected it
 # websockets DEBUG includes handshake headers, including the ephemeral credential.
 _WIRE_LOG = logging.Logger("telegent.realtime.wire", logging.CRITICAL)
 _WIRE_LOG.addHandler(logging.NullHandler())
@@ -134,10 +135,13 @@ class OpenAIRealtimeSession:
         self._awaiting_response = False
         self._caller_speaking = False
         self._tools_pending: set[str] = set()
+        # Our tool output or prompt still needs a response that includes it. Cleared only
+        # when such a response starts: a VAD turn can win the race and reject our request.
         self._tool_reply = False
-        # The server has added the deferred tool output or prompt to the conversation,
-        # so the next response it starts (for example a VAD turn) already answers it.
+        # The server has added that input to the conversation, so the next response it
+        # starts (ours or a VAD turn) already answers it.
         self._deferred_in_conversation = False
+        self._reply_requests = 0
         self._stopped = False
 
     @property
@@ -177,20 +181,25 @@ class OpenAIRealtimeSession:
             await self._send(type="conversation.item.create",
                              item={"type": "message", "role": "user",
                                    "content": [{"type": "input_text", "text": text}]})
-            self._tool_reply = True
+            self._needs_reply()
             await self._reply_when_idle()
 
+    def _needs_reply(self) -> None:
+        self._tool_reply = True
+        self._reply_requests = 0
+
     async def _reply_when_idle(self) -> None:
+        # The cap keeps an unrecognized server echo from turning into a loop of paid replies.
         if (self._tool_reply and not self._active_response and not self._awaiting_response
-                and not self._caller_speaking and not self._tools_pending and not self._stopped):
+                and not self._caller_speaking and not self._tools_pending and not self._stopped
+                and self._reply_requests < MAX_REPLY_REQUESTS):
             self._awaiting_response = True
-            self._tool_reply = False
-            self._deferred_in_conversation = False
+            self._reply_requests += 1
             try:
                 await self._send(type="response.create")
             except RealtimeError:
                 self._awaiting_response = False
-                self._tool_reply = True
+                self._reply_requests -= 1
                 raise
 
     async def send_tool_response(self, responses: Sequence[ToolResponse]) -> None:
@@ -200,7 +209,7 @@ class OpenAIRealtimeSession:
                                  item={"type": "function_call_output", "call_id": response.id,
                                        "output": json.dumps(response.response, ensure_ascii=False)})
                 self._tools_pending.discard(response.id)
-            self._tool_reply = True
+            self._needs_reply()
             await self._reply_when_idle()
 
     def _report_usage(self, response: dict) -> None:
