@@ -97,7 +97,7 @@ class GeminiLiveSession:
                                 if self._log is not None:
                                     self._log.warning(
                                         "Handle resumable ditolak (%s); menyambung ulang sesi baru.",
-                                        exc,
+                                        type(exc).__name__,
                                     )
                                 self._handle = None
                                 self._ws = await self._reconnect(None)

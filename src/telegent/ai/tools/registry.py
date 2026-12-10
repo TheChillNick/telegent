@@ -60,6 +60,13 @@ class ToolRegistry:
             return ToolResponse(
                 request.id, request.name, {"error": f"Tool '{request.name}' tidak dikenal"}
             )
+        if not spec.cancellable and ctx.may_write is not None and not ctx.may_write():
+            return ToolResponse(
+                request.id,
+                request.name,
+                {"error": "Not yet: the callee has not spoken."},
+                spec.scheduling,
+            )
         try:
             result = await asyncio.wait_for(
                 self._invoke(spec, ctx, request.args), timeout=spec.timeout
