@@ -239,3 +239,125 @@ async def test_gemini_default_and_failed_openai_follow_existing_factory(tmp_path
     assert calls == (["gemini"] if engine == "gemini" else ["openai", "gemini"])
     assert "private-mint-body" not in caplog.text
     assert caplog.text.count("using Gemini") == (engine == "openai")
+
+
+def _realtime_call(live, **overrides):
+    from telegent.ai.tools.registry import ToolRegistry
+    from telegent.telegram.call_session import CallSession, SessionState
+
+    class Sink:
+        async def send_frame(self, _frame):
+            pass
+
+    call = CallSession(user_id=1, call_id=2, access_hash=3, sink=Sink(),
+                       live_factory=lambda: nullcontext(live), tools=ToolRegistry(),
+                       settings=settings(**overrides), logger=logging.getLogger("test"))
+    call._live = live
+    call.set_state(SessionState.ACTIVE)
+    call.is_greeting = False
+    return call
+
+
+TOOL_OUTPUT_CREATE = {"type": "conversation.item.create", "item": {
+    "type": "function_call_output", "call_id": "call_1", "output": '{"output": 1}'}}
+TOOL_OUTPUT_ADDED = {"type": "conversation.item.added", "item": {
+    "type": "function_call_output", "call_id": "call_1", "output": '{"output": 1}'}}
+CALLER_AUDIO_ADDED = {"type": "conversation.item.added", "item": {
+    "type": "message", "role": "user", "content": [{"type": "input_audio"}]}}
+
+
+async def test_vad_turn_consumes_a_tool_reply_deferred_while_the_caller_spoke():
+    from telegent.ai.openai_realtime import OpenAIRealtimeSession
+
+    usage = {"input_tokens": 1, "output_tokens": 2}
+    socket = FakeSocket([
+        {"type": "input_audio_buffer.speech_started"},
+        TOOL_OUTPUT_ADDED,
+        {"type": "input_audio_buffer.speech_stopped"},
+        CALLER_AUDIO_ADDED,
+        {"type": "response.created", "response": {"id": "resp_vad"}},
+        {"type": "response.done", "response": {"id": "resp_vad", "status": "completed", "usage": usage}},
+    ])
+    live = OpenAIRealtimeSession(socket, FakeMeter())
+    live._tools_pending.add("call_1")
+    events = live.events()
+    assert isinstance(await anext(events), Interrupted)
+    await live.send_tool_response([ToolResponse("call_1", "check_task", {"output": 1})])
+    assert [type(event) async for event in events] == [TurnComplete]
+    # The VAD turn already answered the tool output: no second, unprompted answer.
+    assert socket.sent == [TOOL_OUTPUT_CREATE]
+
+
+async def test_deferred_tool_reply_still_sent_when_vad_turn_started_before_the_output_landed():
+    from telegent.ai.openai_realtime import OpenAIRealtimeSession
+
+    usage = {"input_tokens": 1, "output_tokens": 2}
+    socket = FakeSocket([
+        {"type": "input_audio_buffer.speech_started"},
+        {"type": "input_audio_buffer.speech_stopped"},
+        CALLER_AUDIO_ADDED,
+        {"type": "response.created", "response": {"id": "resp_vad"}},
+        TOOL_OUTPUT_ADDED,
+        {"type": "response.done", "response": {"id": "resp_vad", "status": "completed", "usage": usage}},
+    ])
+    live = OpenAIRealtimeSession(socket, FakeMeter())
+    live._tools_pending.add("call_1")
+    events = live.events()
+    assert isinstance(await anext(events), Interrupted)
+    await live.send_tool_response([ToolResponse("call_1", "check_task", {"output": 1})])
+    assert [type(event) async for event in events] == [TurnComplete]
+    assert socket.sent == [TOOL_OUTPUT_CREATE, {"type": "response.create"}]
+
+
+async def test_budget_stop_cancels_the_turn_and_hangs_up_without_draining():
+    from telegent.ai.openai_realtime import OpenAIRealtimeSession
+
+    meter = FakeMeter()
+    meter.budget_exhausted = asyncio.Event()
+    socket = FakeSocket([])
+    live = OpenAIRealtimeSession(socket, meter)
+    live._active_response = "resp_1"
+    call = _realtime_call(live)
+    call.tg_out_queue.put_nowait(b"\x00" * 960)  # queued reply that would normally drain first
+    hung_up = asyncio.Event()
+
+    async def on_hangup():
+        hung_up.set()
+
+    call.on_hangup = on_hangup
+    watcher = asyncio.create_task(call._enforce_max_duration())
+    meter.budget_exhausted.set()
+    # A draining hangup waits at least HANGUP_QUIET_SEC (0.5 s) and for the queue to empty.
+    await asyncio.wait_for(hung_up.wait(), 0.4)
+    await watcher
+    assert call.tg_out_queue.empty()
+    assert socket.sent == [{"type": "response.cancel", "response_id": "resp_1"}]
+    await live.send_audio(b"\x01\x00" * 480)
+    [event async for event in live._events({"type": "response.created", "response": {"id": "resp_vad"}})]
+    assert socket.sent[1:] == [{"type": "response.cancel", "response_id": "resp_vad"}]
+    await call.close()
+
+
+async def test_idle_watchdog_treats_ongoing_realtime_speech_as_caller_activity(monkeypatch):
+    from telegent.ai.openai_realtime import OpenAIRealtimeSession
+    from telegent.telegram import call_session
+
+    monkeypatch.setattr(call_session, "IDLE_CHECK_INTERVAL", 0.02)
+    socket = FakeSocket([])
+    live = OpenAIRealtimeSession(socket, FakeMeter())
+    call = _realtime_call(live, idle_prompt_seconds=0.1, idle_hangup_seconds=0.1)
+    call._last_caller_activity = call._last_output_activity = time.monotonic() - 100
+    live._caller_speaking = True  # one long utterance: speech_started, no stop yet
+    watchdog = asyncio.create_task(call._idle_watchdog())
+    try:
+        await asyncio.sleep(0.5)
+        assert socket.sent == [] and not call._hangup_scheduled
+        live._caller_speaking = False
+        for _ in range(50):
+            if socket.sent:
+                break
+            await asyncio.sleep(0.02)
+        assert socket.sent[0]["item"]["content"][0]["text"] == call._settings.idle_prompt_instruction
+    finally:
+        watchdog.cancel()
+        await asyncio.gather(watchdog, return_exceptions=True)

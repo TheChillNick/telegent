@@ -115,6 +115,7 @@ class CallSession:
         # Pengakhiran panggilan oleh AI (tool end_call) / watchdog anti-idle.
         self._hangup_task: Optional[asyncio.Task] = None
         self._hangup_scheduled = False
+        self._hangup_immediate = False
         self._hangup_started = 0.0
         self._hangup_min_wait = 0.0
         self._connected_at: Optional[float] = None
@@ -231,7 +232,12 @@ class CallSession:
             else:
                 await asyncio.wait_for(realtime.wait_for_budget_stop(), timeout=limit)
                 self._log.warning("OpenAI Realtime meter requested call closure.")
-                self.schedule_hangup()
+                # Budget spent or usage unaccounted: no farewell, no further paid audio.
+                try:
+                    await realtime.stop()
+                except Exception:  # noqa: BLE001
+                    self._log.warning("OpenAI Realtime turn could not be cancelled; hanging up.")
+                self.schedule_hangup(immediate=True)
                 return
         except asyncio.TimeoutError:
             pass
@@ -498,13 +504,19 @@ class CallSession:
             task.cancel()
 
     # --------------------------------------------------------------- hangup
-    def schedule_hangup(self, min_wait: float = 0.0) -> None:
+    def schedule_hangup(self, min_wait: float = 0.0, *, immediate: bool = False) -> None:
         """Jadwalkan pengakhiran panggilan setelah audio jawaban selesai diputar.
 
         `min_wait` memberi tenggang minimal (detik) sebelum panggilan ditutup —
         dipakai saat kita minta AI mengucapkan pamitan lebih dulu. Sinkron: aman
         dipanggil dari handler tool (tidak memblokir penerimaan).
+
+        `immediate` drops queued audio and skips the drain, also for a hangup that
+        is already waiting (budget stop during a farewell).
         """
+        if immediate and not self._closing:
+            self._hangup_immediate = True
+            self.flush_outbound()
         if self._hangup_scheduled or self._closing:
             return
         self._hangup_scheduled = True
@@ -522,7 +534,7 @@ class CallSession:
         # (agar kalimat pamitan & lanjutan model tidak terpotong), dan minimal
         # `min_wait` sejak penjadwalan.
         deadline = time.monotonic() + HANGUP_MAX_WAIT
-        while time.monotonic() < deadline:
+        while time.monotonic() < deadline and not self._hangup_immediate:
             now = time.monotonic()
             idle = now - self._last_output_activity
             waited = now - self._hangup_started
@@ -613,6 +625,10 @@ class CallSession:
             while self.state == SessionState.ACTIVE:
                 await asyncio.sleep(IDLE_CHECK_INTERVAL)
                 if self.is_greeting:
+                    continue
+                if isinstance(self._live, OpenAIRealtimeSession) and self._live.caller_speaking:
+                    # Realtime reports speech start and stop only, with no transcripts.
+                    self._note_caller_activity()
                     continue
 
                 now = time.monotonic()

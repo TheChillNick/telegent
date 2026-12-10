@@ -135,9 +135,24 @@ class OpenAIRealtimeSession:
         self._caller_speaking = False
         self._tools_pending: set[str] = set()
         self._tool_reply = False
+        # The server has added the deferred tool output or prompt to the conversation,
+        # so the next response it starts (for example a VAD turn) already answers it.
+        self._deferred_in_conversation = False
+        self._stopped = False
+
+    @property
+    def caller_speaking(self) -> bool:
+        return self._caller_speaking
 
     async def wait_for_budget_stop(self) -> None:
         await self._meter.budget_exhausted.wait()
+
+    async def stop(self) -> None:
+        """Budget stop: send no more caller audio, start no turns, cancel the turn in flight."""
+        self._stopped = True
+        async with self._send_lock:
+            if self._active_response is not None:
+                await self._send(type="response.cancel", response_id=self._active_response)
 
     async def _send(self, **event: Any) -> None:
         try:
@@ -146,6 +161,8 @@ class OpenAIRealtimeSession:
             raise RealtimeError("OpenAI Realtime send failed") from None
 
     async def send_audio(self, pcm24k: bytes) -> None:
+        if self._stopped:
+            return
         async with self._send_lock:
             await self._send(type="input_audio_buffer.append", audio=base64.b64encode(pcm24k).decode("ascii"))
 
@@ -165,9 +182,10 @@ class OpenAIRealtimeSession:
 
     async def _reply_when_idle(self) -> None:
         if (self._tool_reply and not self._active_response and not self._awaiting_response
-                and not self._caller_speaking and not self._tools_pending):
+                and not self._caller_speaking and not self._tools_pending and not self._stopped):
             self._awaiting_response = True
             self._tool_reply = False
+            self._deferred_in_conversation = False
             try:
                 await self._send(type="response.create")
             except RealtimeError:
@@ -208,6 +226,16 @@ class OpenAIRealtimeSession:
         if kind == "response.created":
             self._active_response = event["response"]["id"]
             self._awaiting_response = False
+            if self._deferred_in_conversation:
+                # A VAD turn started after the deferred input joined the conversation.
+                self._tool_reply = False
+                self._deferred_in_conversation = False
+            if self._stopped:
+                async with self._send_lock:
+                    await self._send(type="response.cancel", response_id=self._active_response)
+        elif kind in ("conversation.item.added", "conversation.item.created"):
+            if self._tool_reply and _is_deferred_input(event.get("item") or {}):
+                self._deferred_in_conversation = True
         elif kind == "response.output_audio.delta" and event["response_id"] != self._interrupted_response:
             key = (event["item_id"], event["content_index"])
             audio = self._audio.setdefault(key, Playback(*key))
@@ -281,6 +309,14 @@ class OpenAIRealtimeSession:
                 self._report_usage(response)
                 if response["id"] == response_id:
                     break
+
+
+def _is_deferred_input(item: dict) -> bool:
+    """Tool output or text prompt this client added; caller audio items do not count."""
+    if item.get("type") == "function_call_output":
+        return True
+    return (item.get("type") == "message" and item.get("role") == "user"
+            and any(part.get("type") == "input_text" for part in item.get("content") or []))
 
 
 def _tool_call(item: dict) -> ToolCallEvent:
