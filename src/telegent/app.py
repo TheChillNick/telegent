@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import asyncio
 import signal
+import secrets
+from pathlib import Path
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any, AsyncIterator, Optional
 
@@ -21,13 +21,12 @@ from telegent.ai.tools.builtin import default_tools
 from telegent.ai.tools.kai import KaiTools
 from telegent.ai.tools.registry import ToolRegistry
 from telegent.config import Settings
-from telegent.logging_setup import call_logger, get_logger
+from telegent.logging_setup import call_logger, error_label, get_logger
 from telegent.rate_limit import CallRateLimiter
+from telegent.outbox import Outbox
 from telegent.telegram.call_session import CallSession, SessionState
 from telegent.telegram.media import NtgAudioSink, external_audio_media
 from telegent.telegram.signaling import SignalingService, to_ntg_rtc_server, to_tg_protocol
-
-
 
 
 KAI_MEMORY_MAX_BYTES = 4096
@@ -48,6 +47,32 @@ def _load_owner_memory(path: str, *, max_bytes: int = KAI_MEMORY_MAX_BYTES, log:
             log.warning("Gagal membaca file memori '%s': %s", cleaned, exc)
         return ""
     return raw.decode("utf-8", errors="ignore").strip()
+
+
+async def _within(awaitable, seconds: float) -> tuple[bool, Any]:
+    """(True, result) if `awaitable` finished in time, (False, None) if the deadline expired.
+
+    Unlike wait_for, an exception raised by the awaitable (TimeoutError included)
+    propagates unchanged, so a Pyrogram RPC timeout is never taken for the deadline.
+    """
+    task = asyncio.ensure_future(awaitable)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=seconds)
+    except asyncio.CancelledError:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        raise
+    if not done:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        return False, None
+    return True, task.result()
+
+
+LATE_DISCARD_TIMEOUT = 5.0  # seconds the app stop waits for a late RequestCall id to discard
+STOP_DISCARD_TIMEOUT = 2.0  # seconds one DiscardCall may take during the app stop (no Pyrogram retries)
+DISCARD_GIVE_UP_MARGIN = 0.1  # the late-discard fallback waits this much longer, so the discard's own line wins
+NTG_STOP_TIMEOUT = 10.0  # seconds; then the session is unregistered, the user stays busy until the native stop ends
 
 
 class TelegentApp:
@@ -73,6 +98,14 @@ class TelegentApp:
         )
         self.loop: Optional[asyncio.AbstractEventLoop] = None
         self._stop = asyncio.Event()
+        self._outbox_task: asyncio.Task | None = None
+        self._outgoing_accept: dict[int, asyncio.Future[Any]] = {}
+        self._outgoing_ready = asyncio.Event()
+        self._outgoing_ready.set()
+        # Native stops still running after NTG_STOP_TIMEOUT: the user stays busy until they end.
+        self._native_stops: dict[int, asyncio.Future[Any]] = {}
+        # RequestCalls interrupted by the app stop (also after the ring deadline): discard once the id arrives.
+        self._late_discards: dict[asyncio.Task[None], asyncio.Future[Any]] = {}  # discard task -> its RequestCall
 
     # ---------------------------------------------------------------- lifecycle
     async def run(self) -> None:
@@ -100,10 +133,27 @@ class TelegentApp:
             self.settings.gemini_model,
         )
 
-        await self._stop.wait()
-        await self._shutdown()
+        try:
+            self._start_outbox_watcher()
+            await self._stop.wait()
+        finally:
+            await self._shutdown()
 
     async def _shutdown(self) -> None:
+        self._stop.set()  # an in-flight RequestCall hands its id to _discard_when_known instead of waiting
+        if self._outbox_task is not None:
+            self._outbox_task.cancel()
+            try:
+                await self._outbox_task
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
+                self._log.warning("Outgoing watcher failed (%s); continuing shutdown.", error_label(exc))
+        if self._late_discards:
+            await self._finish_late_discards()
+        if self._native_stops:
+            # Not awaited: the ntgcalls Future may never end (MOU-470 P11: harmless with the real binding).
+            self._log.info("Native media stop still running for %d user(s); not awaited.", len(self._native_stops))
         self._log.info("Mematikan; menutup %d sesi aktif.", len(self.sessions))
         for session in list(self.sessions.values()):
             await session.close()
@@ -112,7 +162,22 @@ class TelegentApp:
             try:
                 await self.app.stop()
             except Exception as exc:  # noqa: BLE001
-                self._log.warning("Gagal menutup klien Telegram: %s", exc)
+                self._log.warning("Gagal menutup klien Telegram: %s", error_label(exc))
+
+    async def _finish_late_discards(self) -> None:
+        """Wait at most LATE_DISCARD_TIMEOUT for the ids, then STOP_DISCARD_TIMEOUT for their DiscardCalls."""
+        pending = dict(self._late_discards)
+        await asyncio.wait(set(pending.values()), timeout=LATE_DISCARD_TIMEOUT)
+        no_id = [task for task, request in pending.items() if not request.done()]
+        sending = {task for task, request in pending.items() if request.done() and not task.done()}
+        if sending:
+            _, sending = await asyncio.wait(sending, timeout=STOP_DISCARD_TIMEOUT + DISCARD_GIVE_UP_MARGIN)
+        if no_id:
+            self._log.warning("Ring discard not sent for %d call(s): no RequestCall id within %.0f s of the stop; "
+                              "the phone may ring until Telegram ends the call.", len(no_id), LATE_DISCARD_TIMEOUT)
+        if sending:
+            self._log.warning("Ring discard not confirmed for %d call(s): DiscardCall still running %.0f s after the id; "
+                              "the phone may ring until Telegram ends the call.", len(sending), STOP_DISCARD_TIMEOUT)
 
     def _install_signal_handlers(self) -> None:
         assert self.loop is not None
@@ -180,6 +245,8 @@ class TelegentApp:
                 self._log.info("[PhoneCall] %s (id=%s)", type(call).__name__, getattr(call, "id", "?"))
                 if isinstance(call, types.PhoneCallRequested):
                     await self._handle_call_requested(call)
+                elif isinstance(call, types.PhoneCallAccepted):
+                    await self._handle_call_accepted(call)
                 elif isinstance(call, types.PhoneCall):
                     await self._handle_call_established(call)
                 elif isinstance(call, types.PhoneCallDiscarded):
@@ -190,7 +257,8 @@ class TelegentApp:
                     try:
                         await self.ntg.send_signaling_data(session.user_id, update.data)
                     except Exception as exc:  # noqa: BLE001
-                        self._log.warning("Gagal memproses signaling masuk: %s", exc)
+                        self._log.warning("Gagal memproses signaling masuk: %s",
+                                          error_label(exc) if session.outgoing else exc)
 
         self.app.add_handler(RawUpdateHandler(handle_raw_update))
 
@@ -274,6 +342,186 @@ class TelegentApp:
 
         return factory
 
+    def _start_outbox_watcher(self) -> None:
+        if self.settings.kai_outbox_dir:
+            self._outbox_task = asyncio.create_task(self._watch_outbox(), name="kai-outbox")
+
+    async def _watch_outbox(self) -> None:
+        cfg = self.settings
+        box: Outbox | None = None
+        while True:
+            try:
+                if box is None:
+                    box = Outbox(Path(cfg.kai_outbox_dir), self._call_outgoing,
+                                 allowed=cfg.kai_call_user_id > 0 and cfg.kai_call_user_id in cfg.allowed_user_id_set,
+                                 max_per_hour=cfg.kai_call_max_per_hour, min_gap=cfg.kai_call_min_gap,
+                                 stale_seconds=cfg.kai_call_stale_seconds, quiet_start=cfg.kai_call_quiet_start,
+                                 quiet_end=cfg.kai_call_quiet_end, timezone_name=cfg.kai_call_timezone)
+                await box.process(active=self._spool_busy())
+            except Exception as exc:
+                self._log.warning("Outgoing spool unavailable; no call attempted/retried: %s", error_label(exc))
+            await asyncio.sleep(1)
+
+    def _spool_busy(self) -> bool:
+        """A live session, or a native stop still running, keeps queued requests waiting."""
+        return bool(self.sessions or self._native_stops)
+
+    @staticmethod
+    def _outcome(session: CallSession, result: str) -> None:
+        future = session.outgoing_result
+        if future is not None and not future.done():
+            future.set_result(result)
+
+    async def _call_outgoing(self, text: str) -> str:
+        """One caller-side attempt. The spool handles queueing and rate policy."""
+        user_id = self.settings.kai_call_user_id
+        if user_id <= 0 or user_id not in self.settings.allowed_user_id_set:
+            return "not-whitelisted"
+        if self.sessions or user_id in self._native_stops:
+            # Normally prevented by the spool. No await separates its activity
+            # check and this reservation, so incoming calls cannot race it.
+            return "busy"
+        assert self.ntg is not None and self.app is not None
+        log = call_logger(user_id, 0)
+        session = CallSession(
+            user_id=user_id, call_id=0, access_hash=0,
+            sink=NtgAudioSink(self.ntg, user_id), live_factory=self._live_factory(user_id, log),
+            tools=self.tools, settings=self.settings, logger=log,
+            opening_text=text, on_stop=self._make_stop(user_id),
+        )
+        session.set_state(SessionState.OUTGOING_CALL)
+        session.on_hangup = self._make_hangup(session)
+        session.outgoing_result = asyncio.get_running_loop().create_future()
+        self._outgoing_accept[user_id] = asyncio.get_running_loop().create_future()
+        self.sessions[user_id] = session
+        result = "failed"
+        try:
+            result = await self._dial_outgoing(session)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # Class + RPC id only: never the message (may echo request data).
+            self._log.warning("Outgoing setup failed: %s", error_label(exc))
+        finally:
+            outcome = session.outgoing_result
+            if outcome is not None and outcome.done() and not outcome.cancelled():
+                result = outcome.result()
+            self._outgoing_ready.set()
+            self._outgoing_accept.pop(user_id, None)
+            if result != "answered":
+                # Also cancel a remotely ringing call when shutdown interrupts it.
+                if session.call_id and self.sessions.get(user_id) is session:
+                    reason = (types.PhoneCallDiscardReasonMissed() if result == "no-answer"
+                              else types.PhoneCallDiscardReasonDisconnect())
+                    await self._discard_call(session, reason, user_id)
+                await session.close()
+        self._log.info("Outgoing call result=%s", result)
+        return result
+
+    async def _dial_outgoing(self, session: CallSession) -> str:
+        """Ring under the ring deadline, then set up under the setup deadline."""
+        try:
+            in_time, accepted = await _within(self._ring_outgoing(session), self.settings.kai_call_ring_timeout)
+        except (TimeoutError, asyncio.TimeoutError):
+            return "no-answer"  # RequestCall RPC timeout: same outcome on every Python version
+        if not in_time:
+            return "no-answer"
+        if isinstance(accepted, str):
+            return accepted
+        # An RPC TimeoutError from setup propagates: "Outgoing setup failed: TimeoutError".
+        in_time, result = await _within(self._setup_outgoing(session, accepted), self.settings.kai_call_setup_timeout)
+        if not in_time:
+            self._log.warning("Outgoing setup timed out after answer (%.0f s).", self.settings.kai_call_setup_timeout)
+            return "failed"
+        return result
+
+    async def _ring_outgoing(self, session: CallSession):
+        assert self.app is not None and self.ntg is not None
+        user_id = session.user_id
+        peer = await self.app.resolve_peer(user_id)
+        if not isinstance(peer, types.InputPeerUser) or peer.user_id != user_id:
+            raise ValueError("callee is not the configured user")
+        dh = await self.app.invoke(functions.messages.GetDhConfig(version=0, random_length=256))
+        await self.ntg.create_p2p_call(user_id)
+        # ntgcalls hashes g_a itself for the calling side (ga_hash=None).
+        ga_hash = await self.ntg.init_exchange(user_id, ntgcalls.DhConfig(g=dh.g, p=dh.p, random=dh.random), None)
+        self._outgoing_ready.clear()
+        try:
+            request = asyncio.create_task(self.app.invoke(functions.phone.RequestCall(
+                user_id=types.InputUser(user_id=peer.user_id, access_hash=peer.access_hash),  # pyright: ignore[reportArgumentType]
+                random_id=secrets.randbits(31), g_a_hash=ga_hash,
+                protocol=to_tg_protocol(self.ntg.get_protocol()),  # pyright: ignore[reportArgumentType]
+            ), retries=0, timeout=min(15, self.settings.kai_call_ring_timeout), sleep_threshold=0))
+            try:
+                response = await asyncio.shield(request)
+            except asyncio.CancelledError:
+                if self._stop.is_set() and not request.done():
+                    # App stop during the RequestCall itself: do not wait up to the 15 s RPC timeout here
+                    # (Docker's grace is 10 s); the app stop waits at most LATE_DISCARD_TIMEOUT for the id.
+                    self._discard_when_known(request, user_id)
+                    raise
+                # Telegram may already be ringing. Keep its response so cleanup
+                # can discard the remote call, including during shutdown. This
+                # can extend local cleanup beyond the ring deadline by RPC latency.
+                try:
+                    response = await asyncio.shield(request)
+                    call = response.phone_call
+                    session.call_id, session.access_hash = call.id, call.access_hash
+                except asyncio.CancelledError:
+                    # Cancelled again (app stop): the id may still arrive; discard the call then.
+                    self._discard_when_known(request, user_id)
+                    raise
+                except Exception as exc:
+                    self._log.warning("RequestCall response unavailable; remote state unknown: %s", error_label(exc))
+                raise
+            call = response.phone_call
+            session.call_id, session.access_hash = call.id, call.access_hash
+        finally:
+            # Raw accepted/discarded updates can arrive before the RPC returns.
+            self._outgoing_ready.set()
+        accepted = self._outgoing_accept[user_id]
+        outcome = session.outgoing_result
+        assert outcome is not None
+        await asyncio.wait((accepted, outcome), return_when=asyncio.FIRST_COMPLETED)
+        if outcome.done():
+            return outcome.result()
+        return accepted.result()
+
+    async def _setup_outgoing(self, session: CallSession, call) -> str:
+        assert self.app is not None and self.ntg is not None
+        user_id = session.user_id
+        outcome = session.outgoing_result
+        assert outcome is not None
+        auth = await self.ntg.exchange_keys(user_id, call.g_b, 0)
+        if outcome.done():
+            return outcome.result()
+        session.set_state(SessionState.CONFIRMING)
+        confirmation = asyncio.create_task(self.app.invoke(functions.phone.ConfirmCall(
+            peer=types.InputPhoneCall(id=session.call_id, access_hash=session.access_hash),  # pyright: ignore[reportArgumentType]
+            g_a=auth.g_a_or_b, key_fingerprint=auth.key_fingerprint,
+            protocol=to_tg_protocol(self.ntg.get_protocol(), call.protocol),  # pyright: ignore[reportArgumentType]
+        )))
+        try:
+            await asyncio.wait((confirmation, outcome), return_when=asyncio.FIRST_COMPLETED)
+            if outcome.done():
+                return outcome.result()
+            response = confirmation.result()
+        finally:
+            if not confirmation.done():
+                confirmation.cancel()
+            await asyncio.gather(confirmation, return_exceptions=True)
+        await self._handle_call_established(response.phone_call)
+        return await outcome
+
+    async def _handle_call_accepted(self, call: types.PhoneCallAccepted) -> None:
+        await self._outgoing_ready.wait()
+        session = self._session_by_call_id(call.id)
+        if session is None or session.state != SessionState.OUTGOING_CALL:
+            return
+        accepted = self._outgoing_accept.get(session.user_id)
+        if accepted is not None and not accepted.done():
+            accepted.set_result(call)
+
     # ---------------------------------------------------------------- call flow
     async def _handle_call_requested(self, call: types.PhoneCallRequested) -> None:
         user_id = call.admin_id
@@ -295,7 +543,12 @@ class TelegentApp:
             await self._discard_call(call, types.PhoneCallDiscardReasonBusy(), user_id)
             return
 
-        if user_id in self.sessions:
+        if user_id in self._native_stops and user_id not in self.sessions:
+            log.warning("Rejected: the previous call's native media stop is still running for this user.")
+            await self._discard_call(call, types.PhoneCallDiscardReasonBusy(), user_id)
+            return
+
+        if user_id in self.sessions or user_id in self._native_stops:
             # Panggilan ganda dari user yang sama (mis. update terduplikasi):
             # tolak yang baru agar sesi lama tidak tertimpa/bocor.
             log.warning("Ditolak: sudah ada sesi aktif untuk user ini.")
@@ -337,17 +590,16 @@ class TelegentApp:
             log.info("AcceptCall terkirim; menunggu konfirmasi penelpon.")
         except Exception:  # noqa: BLE001
             log.exception("Gagal menerima panggilan.")
-            self.sessions.pop(user_id, None)
             await session.close()
 
     async def _handle_call_established(self, call: types.PhoneCall) -> None:
-        user_id = call.admin_id or call.participant_id
-        session = self.sessions.get(user_id) or self._session_by_call_id(call.id)
+        await self._outgoing_ready.wait()
+        session = self._session_by_call_id(call.id)
         if session is None:
             self._log.warning("Sesi untuk call id %s tidak ditemukan.", call.id)
             return
 
-        if session.state != SessionState.INCOMING_CALL:
+        if session.state not in (SessionState.INCOMING_CALL, SessionState.CONFIRMING):
             # Update PhoneCall terduplikasi/terlambat: jangan setup media dua kali.
             self._log.warning(
                 "PhoneCall untuk user %s diabaikan (state=%s).",
@@ -366,7 +618,8 @@ class TelegentApp:
 
         try:
             assert self.ntg is not None
-            await self.ntg.exchange_keys(session.user_id, call.g_a_or_b, call.key_fingerprint)
+            if not session.outgoing:
+                await self.ntg.exchange_keys(session.user_id, call.g_a_or_b, call.key_fingerprint)
             rtc_servers = [to_ntg_rtc_server(conn) for conn in call.connections]
             lib_versions = list(call.protocol.library_versions) if call.protocol else ["13.0.0"]  # pyright: ignore[reportAttributeAccessIssue]
 
@@ -374,7 +627,7 @@ class TelegentApp:
                 session.user_id,
                 rtc_servers,
                 lib_versions,
-                p2p_allowed=True,
+                p2p_allowed=bool(getattr(call, "p2p_allowed", False)),
                 custom_parameters=None,
             )
 
@@ -382,43 +635,116 @@ class TelegentApp:
             await self.ntg.set_stream_sources(session.user_id, ntgcalls.StreamMode.CAPTURE, media)
             await self.ntg.set_stream_sources(session.user_id, ntgcalls.StreamMode.PLAYBACK, media)
 
+            if session._closing:
+                return
             log.info("Media P2P terhubung; membuka sesi Gemini.")
             session.start()
-        except Exception:  # noqa: BLE001
-            log.exception("Gagal menyiapkan media/koneksi.")
-            self.sessions.pop(session.user_id, None)
+            self._outcome(session, "answered")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Media setup failed: %s", error_label(exc))
+            self._outcome(session, "failed")
+            await self._discard_call(session, types.PhoneCallDiscardReasonDisconnect(), session.user_id)
             await session.close()
 
     async def _handle_call_discarded(self, call: types.PhoneCallDiscarded) -> None:
+        await self._outgoing_ready.wait()
         session = self._session_by_call_id(call.id)
         if session is None:
             return
-        self.sessions.pop(session.user_id, None)
+        reason = getattr(call, "reason", None)
+        result = ("busy" if isinstance(reason, types.PhoneCallDiscardReasonBusy) else
+                  "no-answer" if isinstance(reason, types.PhoneCallDiscardReasonMissed) else
+                  "declined" if isinstance(reason, types.PhoneCallDiscardReasonHangup) else "failed")
+        self._outcome(session, result)
         call_logger(session.user_id, session.call_id).info("Panggilan berakhir.")
         await session.close()
+
+    def _discard_when_known(self, request: asyncio.Future[Any], user_id: int) -> None:
+        async def discard() -> None:
+            try:
+                response = await request
+            except Exception as exc:  # noqa: BLE001
+                self._log.warning("RequestCall response unavailable; remote state unknown: %s", error_label(exc))
+                return
+            await self._discard_call(response.phone_call, types.PhoneCallDiscardReasonMissed(), user_id)
+
+        task = asyncio.ensure_future(discard())
+        self._late_discards[task] = request
+        task.add_done_callback(lambda done: self._late_discards.pop(done, None))
 
     async def _discard_call(self, call, reason, user_id: int) -> None:
         if self.app is None:
             return
-        peer = types.InputPhoneCall(id=call.id, access_hash=call.access_hash)
+        peer = types.InputPhoneCall(id=getattr(call, "call_id", None) or call.id, access_hash=call.access_hash)
+        # During the app stop: one try, STOP_DISCARD_TIMEOUT (Pyrogram's default is 15 s x 10 retries).
+        bound: dict[str, Any] = {"retries": 0, "timeout": STOP_DISCARD_TIMEOUT, "sleep_threshold": 0} if self._stop.is_set() else {}
         try:
-            await self.app.invoke(
+            invocation = self.app.invoke(
                 functions.phone.DiscardCall(
                     peer=peer, duration=0, reason=reason, connection_id=0  # pyright: ignore[reportArgumentType]
-                )
+                ),
+                **bound,
             )
-        except Exception:  # noqa: BLE001
-            self._log.exception("Gagal menolak panggilan user=%s", user_id)
+            if self._stop.is_set():
+                await asyncio.wait_for(invocation, STOP_DISCARD_TIMEOUT)
+            else:
+                await invocation
+        except Exception as exc:  # noqa: BLE001
+            if self._stop.is_set():
+                self._log.warning("Discard failed for user=%s: %s; the phone may ring until Telegram ends the call.",
+                                  user_id, error_label(exc))
+            else:
+                self._log.warning("Discard failed for user=%s: %s", user_id, error_label(exc))
+        except asyncio.CancelledError:
+            if self._stop.is_set():
+                self._log.warning("Discard interrupted for user=%s by the stop; the phone may ring until Telegram "
+                                  "ends the call.", user_id)
+            else:  # e.g. the setup deadline cancels the media-failure discard
+                self._log.warning("Discard interrupted for user=%s; the phone may ring until Telegram ends the call.",
+                                  user_id)
+            raise
 
     def _make_stop(self, user_id: int):
         async def stop() -> None:
-            if self.ntg is not None:
-                try:
-                    await self.ntg.stop(user_id)
-                except Exception:  # noqa: BLE001
-                    pass
+            session = self.sessions.get(user_id)
+            started: asyncio.Future[Any] | None = None
+            try:
+                if self.ntg is not None:
+                    native = started = asyncio.ensure_future(self.ntg.stop(user_id))
+                    timed_out = False
+                    try:
+                        await asyncio.wait_for(asyncio.shield(native), NTG_STOP_TIMEOUT)
+                    except (TimeoutError, asyncio.TimeoutError):
+                        timed_out = True
+                        raise
+                    finally:
+                        if not native.done():  # timed out or cancelled: the native stop goes on
+                            self._track_native_stop(user_id, native, timed_out=timed_out)
+            except Exception as exc:  # noqa: BLE001  a failing native stop must not keep the session registered
+                if started is None or started.done():  # a still-running stop was logged by _track_native_stop
+                    self._log.warning("Native media stop failed: %s", error_label(exc))
+            finally:
+                if self.sessions.get(user_id) is session:
+                    self.sessions.pop(user_id, None)
 
         return stop
+
+    def _track_native_stop(self, user_id: int, native: asyncio.Future[Any], *, timed_out: bool = True) -> None:
+        if timed_out:
+            self._log.warning("Native media stop for user=%s still running after %.0f s; user stays busy.",
+                              user_id, NTG_STOP_TIMEOUT)
+        else:
+            self._log.warning("Native media stop for user=%s still running after its wait was cancelled; "
+                              "user stays busy.", user_id)
+        self._native_stops[user_id] = native
+
+        def done(future: asyncio.Future[Any]) -> None:
+            if self._native_stops.get(user_id) is future:
+                del self._native_stops[user_id]
+            if not future.cancelled():
+                future.exception()  # retrieved: asyncio never logs its text
+
+        native.add_done_callback(done)
 
     def _make_hangup(self, session: "CallSession"):
         """Callback untuk mengakhiri panggilan dari sisi AI (tool end_call)."""
@@ -439,9 +765,11 @@ class TelegentApp:
                         )
                     )
                     log.info("Panggilan diakhiri oleh AI (DiscardCall terkirim).")
-                except Exception:  # noqa: BLE001
-                    log.exception("Gagal mengirim DiscardCall.")
-            self.sessions.pop(session.user_id, None)
+                except Exception as exc:  # noqa: BLE001
+                    if session.outgoing:
+                        log.warning("Gagal mengirim DiscardCall: %s", error_label(exc))
+                    else:
+                        log.exception("Gagal mengirim DiscardCall.")
             await session.close()
 
         return hangup
