@@ -620,6 +620,8 @@ class TelegentApp:
             assert self.ntg is not None
             if not session.outgoing:
                 await self.ntg.exchange_keys(session.user_id, call.g_a_or_b, call.key_fingerprint)
+                if session._closing:
+                    return
             rtc_servers = [to_ntg_rtc_server(conn) for conn in call.connections]
             lib_versions = list(call.protocol.library_versions) if call.protocol else ["13.0.0"]  # pyright: ignore[reportAttributeAccessIssue]
 
@@ -630,9 +632,13 @@ class TelegentApp:
                 p2p_allowed=bool(getattr(call, "p2p_allowed", False)),
                 custom_parameters=None,
             )
+            if session._closing:
+                return
 
             media = external_audio_media(self.settings.tg_sample_rate, keep_open=True)
             await self.ntg.set_stream_sources(session.user_id, ntgcalls.StreamMode.CAPTURE, media)
+            if session._closing:
+                return
             await self.ntg.set_stream_sources(session.user_id, ntgcalls.StreamMode.PLAYBACK, media)
 
             if session._closing:
@@ -641,6 +647,8 @@ class TelegentApp:
             session.start()
             self._outcome(session, "answered")
         except Exception as exc:  # noqa: BLE001
+            if session._closing:
+                return  # the closer already reported, discarded and stopped
             log.warning("Media setup failed: %s", error_label(exc))
             self._outcome(session, "failed")
             await self._discard_call(session, types.PhoneCallDiscardReasonDisconnect(), session.user_id)
