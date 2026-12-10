@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -54,6 +55,9 @@ class Settings(BaseSettings):
     vad_silence_ms: int = Field(default=500, ge=100, le=5000)
     system_instruction: str = DEFAULT_SYSTEM_INSTRUCTION
     greeting_prompt: str = DEFAULT_GREETING_PROMPT
+    voice_engine: Literal["gemini", "openai", "alternate"] = "gemini"
+    openai_realtime_model: Literal["gpt-realtime-2.1-mini", "gpt-realtime-2.1"] = "gpt-realtime-2.1-mini"
+    openai_voice: str = "cedar"
 
     persona: str = "default"
     kai_api_base: str = ""

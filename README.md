@@ -84,6 +84,9 @@ Catatan:
 | `TELEGRAM_SESSION_NAME` | `userbot_session` | Nama file sesi (tanpa `.session`) |
 | `TELEGRAM_SESSION_DIR` | `.` | Direktori sesi (`/data` di Docker) |
 | `GEMINI_MODEL` | `gemini-3.1-flash-live-preview` | Model Live API |
+| `VOICE_ENGINE` | `gemini` | Incoming calls use `gemini`, `openai`, or `alternate` |
+| `OPENAI_REALTIME_MODEL` | `gpt-realtime-2.1-mini` | Must match the meter. Supports `gpt-realtime-2.1`. |
+| `OPENAI_VOICE` | `cedar` | Realtime voice. Must match the meter. |
 | `ALLOWED_USER_IDS` | *(kosong = semua)* | Whitelist ID Telegram, pisah koma |
 | `MAX_CONCURRENT_CALLS` | `4` | Batas panggilan bersamaan |
 | `MAX_CALL_DURATION` | `600` | Durasi maksimum 1 panggilan (detik); `0` = tanpa batas |
@@ -93,6 +96,24 @@ Catatan:
 | `SYSTEM_INSTRUCTION` / `GREETING_PROMPT` | *(default di kode)* | Persona & sapaan |
 
 CLI opsional: `--allow-user <id>` (boleh berulang), `--log-level`.
+
+### Kai's OpenAI Realtime trial
+
+Write `gemini`, `openai`, or `alternate` to `/data/voice-engine` to override the
+environment on the next incoming call. For local runs this file lives in
+`TELEGRAM_SESSION_DIR`. Remove the override to use the environment again.
+Alternate starts with Gemini and saves the next engine in `voice-engine.next`
+in the same directory. The choice advances for each admitted incoming call,
+including an OpenAI attempt that falls back.
+
+OpenAI Realtime announces itself in the greeting, uses 24 kHz mono PCM16,
+and runs the same tool registry. It gets a 30-second client secret through
+`KAI_API_BASE` using the existing `KAI_API_TOKEN`. The host meter supplies the
+persona, memory and voice settings. Configure both services using the
+[Kai voice operator guide](https://github.com/TheChillNick/Hetzner-Server-Setup/blob/923b610/docs/KAI-VOICE.md#openai-realtime-trial-2026-12-09).
+The call uses Gemini if Realtime setup fails or the mint request reaches five
+seconds. An active Realtime call ends at the earlier of the configured call
+limit and 59 minutes, or when the meter requests it to end.
 
 ---
 
