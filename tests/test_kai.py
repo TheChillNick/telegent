@@ -309,7 +309,7 @@ def test_kai_tool_specs_behavior_scheduling_and_timeouts():
     """D4/D5/E5: verify behavior, scheduling, cancellable, and timeouts on KaiTools."""
     specs = {s.name: s for s in KaiTools("https://kai.invalid/api", "fake").specs()}
     assert set(specs) == {"get_status", "create_task", "capture_note", "request_confirm", "check_task",
-                          "ask_now", "do_now"}
+                          "ask_now", "do_now", "open_decisions", "answer_decision"}
     for write_name in ("create_task", "capture_note", "request_confirm"):
         assert specs[write_name].behavior == "NON_BLOCKING"
         assert specs[write_name].scheduling == "WHEN_IDLE"
@@ -546,3 +546,69 @@ async def test_event_reader_filters_to_tracked_call_tasks_ignoring_quiet(tmp_pat
         task.cancel()
         with suppress(asyncio.CancelledError):
             await task
+
+
+DECISION_PARAGRAPH = (
+    "Když hovor začneš oznámením o rozhodnutích, zavolej open_decisions. Každé rozhodnutí řekni nejvýš "
+    "třemi větami a skonči možnostmi. Odpověď ulož nástrojem answer_decision a zopakuj ji jednou větou. "
+    "U rozhodnutí s needs_tap řekni po odpovědi: „Potvrď to ✅ v Telegramu, a když je bot zamčený, "
+    "nejdřív se přihlas.“ Tím nic ničivého ani placeného nepotvrzuješ: na to je ✅. "
+    "Mluv jazykem, kterým mluví Štěpán."
+)
+
+
+async def test_decision_tools_reach_the_backend():
+    seen = []
+
+    def handler(request):
+        seen.append((request.method, request.url.path, request.content, dict(request.url.params)))
+        body = {"status": "pending"} if request.method == "POST" else {"decisions": []}
+        return httpx.Response(202 if request.method == "POST" else 200, json=body)
+
+    specs = {s.name: s for s in KaiTools(
+        "http://kai/api", "t", transport=httpx.MockTransport(handler)).specs()}
+    ctx = ToolContext(user_id=1, call_id="c")
+    assert await specs["open_decisions"].handler(ctx, {}) == {"decisions": []}
+    await specs["answer_decision"].handler(ctx, {"decision_id": "d-1a2b3c4d", "option": 2})
+    assert [(m, p) for m, p, _, _ in seen] == [("GET", "/api/open_decisions"), ("POST", "/api/answer_decision")]
+    assert seen[0][3] == {"user_id": "1", "call_id": "c"}
+    assert json.loads(seen[1][2]) == {"decision_id": "d-1a2b3c4d", "option": 2, "user_id": 1, "call_id": "c"}
+    assert specs["answer_decision"].parameters_json_schema["required"] == ["decision_id"]
+    assert set(specs["answer_decision"].parameters_json_schema["properties"]) == {"decision_id", "option", "words"}
+
+
+def test_answer_decision_is_a_write_tool():
+    specs = {s.name: s for s in KaiTools("http://kai/api", "t").specs()}
+    assert specs["answer_decision"].cancellable is False
+    assert specs["open_decisions"].cancellable is True
+
+
+async def test_answer_decision_is_gated_by_n12_until_callee_spoke():
+    from telegent.ai.tools.registry import ToolRegistry
+    from telegent.ai.tools.spec import ToolRequest
+    posts = []
+
+    def handler(request):
+        if request.method == "POST":
+            posts.append(request.url.path)
+        return httpx.Response(200, json={"decisions": []})
+
+    reg = ToolRegistry()
+    for spec in KaiTools("http://kai/api", "t", transport=httpx.MockTransport(handler)).specs():
+        reg.register(spec)
+    spoke = False
+    ctx = ToolContext(user_id=1, call_id=1, may_write=lambda: spoke)
+    refused = await reg.execute(ctx, ToolRequest("1", "answer_decision", {"decision_id": "d", "option": 1}))
+    assert refused.response == {"error": "Not yet: the callee has not spoken."} and posts == []
+    assert "output" in (await reg.execute(ctx, ToolRequest("2", "open_decisions", {}))).response
+    spoke = True
+    allowed = await reg.execute(ctx, ToolRequest("3", "answer_decision", {"decision_id": "d", "option": 1}))
+    assert "output" in allowed.response and posts == ["/api/answer_decision"]
+
+
+def test_persona_knows_the_decision_tools():
+    text = settings(persona="kai").system_instruction
+    assert "open_decisions" in text and "answer_decision" in text and "request_confirm" in text
+    assert "needs_tap" in text
+    assert DECISION_PARAGRAPH in text
+    assert text.endswith("\n\n" + DECISION_PARAGRAPH + "\n")
