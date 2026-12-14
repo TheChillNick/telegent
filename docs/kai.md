@@ -134,8 +134,9 @@ deadline) that the stop interrupts logs `Discard interrupted for user=<id> by th
 Telegram ends the call.`; the same line appears for a bounded late discard that the process end (`asyncio.run`
 teardown) cuts. Outside the stop a failed DiscardCall logs the short line
 `Discard failed for user=<id>: <error>`. The only other canceller is the setup deadline after a media failure: it logs
-`Discard interrupted for user=<id> by the setup deadline; the cleanup discard follows.` and the call's cleanup then
-sends its own DiscardCall (silent on success, `Discard failed for user=<id>: <error>` on failure). One call can log
+`Discard interrupted for user=<id> by the setup deadline. Cleanup retries only if the session is still registered.`
+If a remote hangup has already removed the session, cleanup skips the second DiscardCall. Otherwise it retries
+silently on success and logs `Discard failed for user=<id>: <error>` on failure. One call can log
 two lines, both true: a stop during the media-failure discard logs the "by the stop" line and then the cleanup
 discard's `Discard failed …; the phone may ring …` line; an ID that comes after the 5 s wait (during the client stop)
 still starts its late discard, so the call logs `Ring discard not sent …` and then, when the teardown cuts that
