@@ -6,6 +6,14 @@ dijawab otomatis oleh AI dengan suara bahasa Indonesia, mendukung **tool calling
 Dibangun di atas `pyrogram` (signaling MTProto) + `ntgcalls` (media WebRTC) +
 **Google Gemini Live API** (`google-genai`).
 
+<!-- project-media:start -->
+<p align="center">
+  <a href="assets/media/poster.png"><img src="assets/media/preview.webp" width="640" alt="Gagang telepon merah muda melayang di antara dua gelembung percakapan berisi gelombang suara."></a>
+  <br>
+  <a href="assets/media/loop.mp4">Tonton animasi 6 detik</a> &nbsp;·&nbsp; <a href="assets/media/fluid.svg">Latar animasi (SVG)</a> &nbsp;·&nbsp; <a href="assets/media">Semua berkas media</a>
+</p>
+<!-- project-media:end -->
+
 ---
 
 ## Arsitektur

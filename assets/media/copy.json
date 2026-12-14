@@ -1,0 +1,18 @@
+{
+  "id": 39,
+  "name": "telegent",
+  "visibility": "public",
+  "archived": false,
+  "title": "Telegent",
+  "category": "Voice",
+  "colors": [
+    "#042732",
+    "#ff5a89",
+    "#55efce",
+    "#fff0c8"
+  ],
+  "en": "Have a live voice conversation in Indonesian with an assistant on Telegram.",
+  "cs": "S hlasovým asistentem na Telegramu můžete v reálném čase mluvit indonésky.",
+  "alt_en": "A pink telephone receiver bobs on a coiled cord between two speech bubbles filled with pulsing sound waves.",
+  "alt_cs": "Růžové telefonní sluchátko se pohupuje na kroucené šňůře. V bublinách po obou stranách pulzují zvukové vlny."
+}
