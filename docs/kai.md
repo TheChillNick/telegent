@@ -26,6 +26,8 @@ Use HTTPS for remote backends. No backend is contacted during startup.
 | `create_task` | POST | `title`, `user_id`, `call_id` JSON | 202 JSON with queued task ID |
 | `capture_note` | POST | `text`, `user_id`, `call_id` JSON | 200 JSON acknowledgement |
 | `request_confirm` | POST | `question`, `user_id`, `call_id` JSON | 200 JSON pending confirmation ID |
+| `open_decisions` | GET | `user_id`, `call_id` query parameters | 200 JSON `{"decisions": [...]}` (`decision_id`, `say`, `options`, `needs_tap`, `awaiting_tap`) |
+| `answer_decision` | POST | `decision_id`, `option` (1-based) or `words`, `user_id`, `call_id` JSON | 202 JSON `{"id", "status": "pending"}`; a write tool, so the N12 gate applies |
 
 The task endpoint must enqueue work and return immediately, never wait for task
 execution. Kai returns `on it` on acceptance; completion arrives through events.
