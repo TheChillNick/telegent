@@ -25,7 +25,6 @@ MAX_REALTIME_SECONDS = 59 * 60  # The upstream session expires after 60 minutes.
 MINT_TIMEOUT = 5.0
 PCM_BYTES_PER_MS = 48  # 24 kHz, s16le mono
 MAX_REPLY_REQUESTS = 2  # first request + one retry after a VAD turn rejected it
-TEXT_PROMPT = "text prompt"  # key of a prompt item; tool outputs use their call id
 # websockets DEBUG includes handshake headers, including the ephemeral credential.
 _WIRE_LOG = logging.Logger("telegent.realtime.wire", logging.CRITICAL)
 _WIRE_LOG.addHandler(logging.NullHandler())
@@ -143,6 +142,7 @@ class OpenAIRealtimeSession:
         # it starts (ours or a VAD turn) already answers it and every input before it.
         self._deferred_in_conversation = False
         self._latest_input: str | None = None
+        self._prompts_sent = 0
         self._reply_requests = 0
         self._stopped = False
 
@@ -180,10 +180,12 @@ class OpenAIRealtimeSession:
 
     async def send_prompt(self, text: str) -> None:
         async with self._send_lock:
+            self._prompts_sent += 1
+            item_id = f"prompt_{self._prompts_sent}"
             await self._send(type="conversation.item.create",
-                             item={"type": "message", "role": "user",
+                             item={"id": item_id, "type": "message", "role": "user",
                                    "content": [{"type": "input_text", "text": text}]})
-            self._needs_reply(TEXT_PROMPT)
+            self._needs_reply(item_id)
             await self._reply_when_idle()
 
     def _needs_reply(self, latest_input: str) -> None:
@@ -248,7 +250,7 @@ class OpenAIRealtimeSession:
                 async with self._send_lock:
                     await self._send(type="response.cancel", response_id=self._active_response)
         elif kind in ("conversation.item.added", "conversation.item.created"):
-            if self._tool_reply and _deferred_input(event.get("item") or {}) == self._latest_input:
+            if self._tool_reply and _input_id(event.get("item") or {}) == self._latest_input:
                 self._deferred_in_conversation = True
         elif kind == "response.output_audio.delta" and event["response_id"] != self._interrupted_response:
             key = (event["item_id"], event["content_index"])
@@ -306,33 +308,29 @@ class OpenAIRealtimeSession:
     async def close(self) -> None:
         # The call receiver has stopped. Give an in-flight turn a short window
         # to return usage after cancellation before the transport is closed.
-        active = self._active_response
-        if active is not None:
+        # A requested turn counts too: its creation may still sit unread in the socket.
+        if self._active_response is not None or self._awaiting_response:
             try:
-                await asyncio.wait_for(self._finish_active_response(active), 0.75)
+                await asyncio.wait_for(self._finish_response(self._active_response), 0.75)
             except Exception:
                 pass
         await self._ws.close()
 
-    async def _finish_active_response(self, response_id: str) -> None:
-        await self._send(type="response.cancel", response_id=response_id)
+    async def _finish_response(self, response_id: str | None) -> None:
+        # Without an id the server cancels the response in progress.
+        await self._send(type="response.cancel", **({} if response_id is None else {"response_id": response_id}))
         async for raw in self._ws:
             event = json.loads(raw)
             if event["type"] == "response.done":
                 response = event["response"]
                 self._report_usage(response)
-                if response["id"] == response_id:
+                if response_id in (None, response["id"]):
                     break
 
 
-def _deferred_input(item: dict) -> str | None:
-    """Which input this client added: the tool call id or TEXT_PROMPT. None for caller audio and other items."""
-    if item.get("type") == "function_call_output":
-        return item.get("call_id")
-    if (item.get("type") == "message" and item.get("role") == "user"
-            and any(part.get("type") == "input_text" for part in item.get("content") or [])):
-        return TEXT_PROMPT
-    return None
+def _input_id(item: dict) -> str | None:
+    """Tool outputs are matched by call id, prompts by the item id this client gave them."""
+    return item.get("call_id") if item.get("type") == "function_call_output" else item.get("id")
 
 
 def _tool_call(item: dict) -> ToolCallEvent:

@@ -489,3 +489,54 @@ async def test_second_tool_output_is_answered_when_a_vad_turn_covers_only_the_fi
     await _feed(live, {"type": "response.done", "response": {"id": "resp_tool", "status": "completed",
                                                              "usage": usage}})
     assert socket.sent == [{"type": "response.create"}]
+
+
+async def test_second_prompt_is_answered_when_a_vad_turn_covers_only_the_first():
+    from telegent.ai.openai_realtime import OpenAIRealtimeSession
+
+    usage = {"input_tokens": 1, "output_tokens": 2}
+    socket = FakeSocket([])
+    live = OpenAIRealtimeSession(socket, FakeMeter())
+    await _feed(live, {"type": "input_audio_buffer.speech_started"})
+    await live.send_prompt("First task event")
+    await live.send_prompt("Second task event")
+    first, second = (event["item"] for event in socket.sent)
+    await _feed(live, {"type": "conversation.item.added", "item": first})
+    socket.sent.clear()
+    await _feed(live, {"type": "input_audio_buffer.speech_stopped"})
+    # The VAD turn started with only the first prompt in the conversation.
+    await _feed(live, {"type": "response.created", "response": {"id": "resp_vad"}})
+    await _feed(live, {"type": "conversation.item.added", "item": second})
+    await _feed(live, {"type": "response.done", "response": {"id": "resp_vad", "status": "completed",
+                                                             "usage": usage}})
+    assert socket.sent == [{"type": "response.create"}]
+    await _feed(live, {"type": "response.created", "response": {"id": "resp_prompt"}})
+    await _feed(live, {"type": "response.done", "response": {"id": "resp_prompt", "status": "completed",
+                                                             "usage": usage}})
+    assert socket.sent == [{"type": "response.create"}]
+
+
+async def test_close_reports_usage_of_a_requested_response_whose_creation_was_not_read():
+    from telegent.ai.openai_realtime import OpenAIRealtimeSession
+
+    usage = {"input_tokens": 3, "output_tokens": 40}
+    meter = FakeMeter()
+    socket = FakeSocket([
+        {"type": "response.created", "response": {"id": "resp_1"}},
+        {"type": "response.done", "response": {"id": "resp_1", "status": "cancelled", "usage": usage}},
+    ])
+    live = OpenAIRealtimeSession(socket, meter)
+    await live.send_prompt("Ahoj")
+    socket.sent.clear()
+    await live.close()
+    assert socket.sent == [{"type": "response.cancel"}]  # no id yet: cancels the response in progress
+    assert meter.reports == [("resp_1", usage)]
+
+
+async def test_close_without_a_response_does_not_wait_for_usage():
+    from telegent.ai.openai_realtime import OpenAIRealtimeSession
+
+    socket = FakeSocket([{"type": "response.done", "response": {"id": "resp_1", "usage": {}}}])
+    live = OpenAIRealtimeSession(socket, FakeMeter())
+    await live.close()
+    assert socket.sent == [] and live._meter.reports == []
