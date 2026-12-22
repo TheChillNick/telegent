@@ -109,8 +109,8 @@ including an OpenAI attempt that falls back.
 OpenAI Realtime announces itself in the greeting, uses 24 kHz mono PCM16,
 and runs the same tool registry. It gets a 30-second client secret through
 `KAI_API_BASE` using the existing `KAI_API_TOKEN`. The host meter supplies the
-persona, memory and voice settings. Configure both services using the
-[Kai voice operator guide](https://github.com/TheChillNick/Hetzner-Server-Setup/blob/923b610/docs/KAI-VOICE.md#openai-realtime-trial-2026-12-09).
+persona, memory and voice settings. Both services need the same
+`KAI_API_TOKEN`.
 The call uses Gemini if Realtime setup fails or the mint request reaches five
 seconds. An active Realtime call ends at the earlier of the configured call
 limit and 59 minutes, or when the meter requests it to end.

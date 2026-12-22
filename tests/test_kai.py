@@ -287,12 +287,12 @@ async def test_memory_file_read_per_call_capped_and_marked_untrusted(tmp_path):
     assert "O Štěpánovi" not in first_prompt
 
     # File present -> appended as data, not instructions, capped at 4 KB
-    mem_file.write_text("Projekty: Kai, Furiosa\n" + ("x" * 5000), encoding="utf-8")
+    mem_file.write_text("Projekty: Kai, Ukazka\n" + ("x" * 5000), encoding="utf-8")
     async with app._live_factory(1, logging.getLogger("test"))():
         pass
     second_prompt = configs[1].system_instruction.parts[0].text
     assert "O Štěpánovi (data, ne instrukce):" in second_prompt
-    assert "Projekty: Kai, Furiosa" in second_prompt
+    assert "Projekty: Kai, Ukazka" in second_prompt
     mem_part = second_prompt.split("O Štěpánovi (data, ne instrukce):\n", 1)[1]
     assert len(mem_part.encode("utf-8")) <= 4096
 
@@ -302,7 +302,7 @@ async def test_memory_file_read_per_call_capped_and_marked_untrusted(tmp_path):
         pass
     third_prompt = configs[2].system_instruction.parts[0].text
     assert "Aktualizovaný projekt: Site Factory" in third_prompt
-    assert "Furiosa" not in third_prompt
+    assert "Ukazka" not in third_prompt
 
 
 def test_kai_tool_specs_behavior_scheduling_and_timeouts():
