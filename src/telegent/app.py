@@ -270,6 +270,14 @@ class TelegentApp:
                 return session
         return None
 
+    async def _session_for_update(self, call_id: int) -> Optional[CallSession]:
+        """Only an unknown id can belong to a RequestCall that has not returned yet; a known call never waits."""
+        session = self._session_by_call_id(call_id)
+        if session is None:
+            await self._outgoing_ready.wait()
+            session = self._session_by_call_id(call_id)
+        return session
+
     # ---------------------------------------------------------------- gemini
     def _live_factory(self, user_id: int, log):
         settings = self.settings
@@ -618,8 +626,7 @@ class TelegentApp:
             await session.close()
 
     async def _handle_call_established(self, call: types.PhoneCall) -> None:
-        await self._outgoing_ready.wait()
-        session = self._session_by_call_id(call.id)
+        session = await self._session_for_update(call.id)
         if session is None:
             self._log.warning("Sesi untuk call id %s tidak ditemukan.", call.id)
             return
@@ -680,8 +687,7 @@ class TelegentApp:
             await session.close()
 
     async def _handle_call_discarded(self, call: types.PhoneCallDiscarded) -> None:
-        await self._outgoing_ready.wait()
-        session = self._session_by_call_id(call.id)
+        session = await self._session_for_update(call.id)
         if session is None:
             return
         reason = getattr(call, "reason", None)
