@@ -12,6 +12,7 @@ from telegent.ai.tools.spec import ToolContext, ToolSpec
 
 DEFAULT_POLL_INTERVAL = 0.25
 DEFAULT_POLL_TIMEOUT = 6.0
+LATE_POLL_INTERVAL = 2.0  # after Kai heard `pending`, until the task exists or the call ends
 CREATE_TASK_TIMEOUT = 10.0
 CREATE_TASK_MARGIN = 0.25  # left to return the accepted id before the registry gives up on the tool
 
@@ -36,9 +37,9 @@ class KaiTools:
         return {"Authorization": f"Bearer {self.token}"}
 
     async def _poll_task_request(
-        self, client: httpx.AsyncClient, req_id: str, ctx: ToolContext, tool_deadline: float
+        self, client: httpx.AsyncClient, req_id: str, ctx: ToolContext, tool_deadline: float, poll_timeout: float
     ) -> dict[str, Any]:
-        deadline = time.monotonic() + self.poll_timeout
+        deadline = time.monotonic() + poll_timeout
         encoded_id = quote(req_id, safe="")
         while True:
             try:
@@ -77,6 +78,17 @@ class KaiTools:
             if remaining <= 0:
                 return {"status": "pending", "task_id": req_id}
             await asyncio.sleep(min(self.poll_interval, remaining))
+
+    async def _track_late_task(self, req_id: str, ctx: ToolContext) -> None:
+        """Task events name the task, never the request, so its number is needed even after Kai heard `pending`."""
+        async with httpx.AsyncClient(
+            transport=self.transport, timeout=4.0, follow_redirects=False
+        ) as client:
+            status = "pending"
+            while status == "pending":
+                await asyncio.sleep(LATE_POLL_INTERVAL)
+                result = await self._poll_task_request(client, req_id, ctx, time.monotonic() + 4.0, poll_timeout=0)
+                status = result["status"]
 
     def specs(self) -> list[ToolSpec]:
         return [
@@ -280,7 +292,10 @@ class KaiTools:
                 req_id = data.get("id")
                 if not isinstance(req_id, str) or not req_id:
                     return {"status": "pending", "task": data}
-                return await self._poll_task_request(client, req_id, ctx, tool_deadline)
+                result = await self._poll_task_request(client, req_id, ctx, tool_deadline, self.poll_timeout)
+            if result["status"] == "pending" and ctx.background is not None:
+                ctx.background(self._track_late_task(req_id, ctx))
+            return result
 
         return ToolSpec(
             name="create_task",

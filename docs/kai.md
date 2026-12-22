@@ -60,6 +60,8 @@ Write tools (`create_task`, `capture_note`, `request_confirm`) declare `NON_BLOC
 with `WHEN_IDLE` scheduling and ignore mid-flight `ToolCallCancelled` once started.
 `create_task` polls `GET /api/requests/{id}` (up to 6 s) for the Paperclip identifier,
 agent and queue position, and tracks that identifier on the active `CallSession`.
+If the request is still pending, its status is read every 2 s until the task exists
+or the call ends, so events of a late task are still announced.
 `check_task` calls `GET /api/task/{identifier}` (blocking, 10 s timeout) and treats
 404 as `verified: false`.
 

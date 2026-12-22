@@ -8,7 +8,7 @@ import time
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Coroutine, Optional
 
 from telegent.ai.event_reader import format_kai_task_event, read_events
 from telegent.ai.events import (
@@ -538,6 +538,12 @@ class CallSession:
         if cleaned:
             self._call_task_ids.add(cleaned)
 
+    def _run_in_background(self, work: Coroutine[Any, Any, None]) -> None:
+        if self._closing:
+            work.close()
+        else:
+            self._tasks.append(asyncio.create_task(work))
+
     def _spawn_tool(self, event: ToolCallEvent) -> None:
         request = ToolRequest(id=event.id, name=event.name, args=event.args)
         self._tool_names[event.id] = event.name
@@ -555,6 +561,7 @@ class CallSession:
             logger=self._tool_log,
             hangup=self.schedule_hangup,
             track_task=self.track_task,
+            background=self._run_in_background,
             may_write=(lambda: self._callee_spoke) if self.outgoing else None,
         )
         try:

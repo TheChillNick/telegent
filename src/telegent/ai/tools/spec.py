@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Union
+from typing import Any, Awaitable, Callable, Coroutine, Union
 
 # Handler tool: menerima (konteks, argumen) dan mengembalikan dict hasil.
 # Boleh sinkron (dict) maupun asinkron (coroutine).
@@ -24,6 +24,8 @@ class ToolContext:
     hangup: Callable[[], None] | None = None
     # Remember a task created in this call, so only its events are spoken later.
     track_task: Callable[[str], None] | None = None
+    # Run work that outlives this tool call; it is cancelled when the phone call ends.
+    background: Callable[[Coroutine[Any, Any, None]], None] | None = None
     # Outgoing calls only: False until the callee has spoken; write tools are refused meanwhile.
     may_write: Callable[[], bool] | None = None
 

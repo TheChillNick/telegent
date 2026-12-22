@@ -409,6 +409,71 @@ async def test_create_task_poll_in_flight_at_the_poll_deadline_still_returns_the
     assert result.response["output"]["identifier"] == "TASK-5"
 
 
+def _late_task_call(monkeypatch, backend):
+    """A call whose create_task gives up polling at once, with a backend that answers from `backend`."""
+    from telegent.ai.tools import kai
+    from telegent.ai.tools.registry import ToolRegistry
+
+    monkeypatch.setattr(kai, "LATE_POLL_INTERVAL", 0.01)
+
+    def transport(request):
+        if request.method == "POST":
+            return httpx.Response(202, json={"id": "req-6", "status": "pending"})
+        backend["polls"] += 1
+        return httpx.Response(200, json={"id": "req-6", **backend["request"]})
+
+    registry = ToolRegistry()
+    for spec in KaiTools("https://kai.invalid/api", "fake", transport=httpx.MockTransport(transport),
+                         poll_interval=0.01, poll_timeout=0).specs():
+        registry.register(spec)
+    live = FakeLiveSession()
+    session = make_session(settings=settings(idle_enabled=False), live=live, tools=registry)
+    session._live = live
+    return session, live
+
+
+async def test_events_of_a_task_created_after_the_polling_window_are_accepted(monkeypatch):
+    """The feed names the task, never the request or the call, so a late task number must still be tracked."""
+    from telegent.ai.tools.spec import ToolRequest
+
+    backend = {"polls": 0, "request": {"status": "sending"}}
+    session, live = _late_task_call(monkeypatch, backend)
+    event = {"ts": 1.0, "id": "issue-uuid", "issue": "TASK-6", "status": "done", "title": "x",
+             "agent": "agent-uuid", "quiet": True}
+    try:
+        await session._run_tool(ToolRequest("1", "create_task", {"title": "Slow backend"}))
+        assert live.tool_responses[0].response == {"output": {"status": "pending", "task_id": "req-6"}}
+        assert not session._is_call_event(event)
+        backend["request"] = {"status": "queued", "identifier": "TASK-6"}
+        for _ in range(100):
+            if session._is_call_event(event):
+                break
+            await asyncio.sleep(0.01)
+        assert session._is_call_event(event)
+        polls = backend["polls"]
+        await asyncio.sleep(0.05)
+        assert backend["polls"] == polls  # resolved: no further requests
+    finally:
+        await session.close()
+
+
+async def test_late_task_polling_stops_with_the_call(monkeypatch):
+    from telegent.ai.tools.spec import ToolRequest
+
+    backend = {"polls": 0, "request": {"status": "sending"}}
+    session, _ = _late_task_call(monkeypatch, backend)
+    await session._run_tool(ToolRequest("1", "create_task", {"title": "Never created"}))
+    for _ in range(100):
+        if backend["polls"] >= 3:
+            break
+        await asyncio.sleep(0.01)
+    assert backend["polls"] >= 3
+    await session.close()
+    polls = backend["polls"]
+    await asyncio.sleep(0.05)
+    assert backend["polls"] == polls
+
+
 async def test_check_task_verified_unverified_and_404():
     """E5: check_task calls GET /api/task/{identifier} and handles 404 as unverified."""
     def transport(request):
