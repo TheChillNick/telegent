@@ -25,6 +25,7 @@ MAX_REALTIME_SECONDS = 59 * 60  # The upstream session expires after 60 minutes.
 MINT_TIMEOUT = 5.0
 PCM_BYTES_PER_MS = 48  # 24 kHz, s16le mono
 MAX_REPLY_REQUESTS = 2  # first request + one retry after a VAD turn rejected it
+TEXT_PROMPT = "text prompt"  # key of a prompt item; tool outputs use their call id
 # websockets DEBUG includes handshake headers, including the ephemeral credential.
 _WIRE_LOG = logging.Logger("telegent.realtime.wire", logging.CRITICAL)
 _WIRE_LOG.addHandler(logging.NullHandler())
@@ -138,9 +139,10 @@ class OpenAIRealtimeSession:
         # Our tool output or prompt still needs a response that includes it. Cleared only
         # when such a response starts: a VAD turn can win the race and reject our request.
         self._tool_reply = False
-        # The server has added that input to the conversation, so the next response it
-        # starts (ours or a VAD turn) already answers it.
+        # The server has added our latest input to the conversation, so the next response
+        # it starts (ours or a VAD turn) already answers it and every input before it.
         self._deferred_in_conversation = False
+        self._latest_input: str | None = None
         self._reply_requests = 0
         self._stopped = False
 
@@ -181,12 +183,15 @@ class OpenAIRealtimeSession:
             await self._send(type="conversation.item.create",
                              item={"type": "message", "role": "user",
                                    "content": [{"type": "input_text", "text": text}]})
-            self._needs_reply()
+            self._needs_reply(TEXT_PROMPT)
             await self._reply_when_idle()
 
-    def _needs_reply(self) -> None:
+    def _needs_reply(self, latest_input: str) -> None:
         self._tool_reply = True
         self._reply_requests = 0
+        # An echo of an earlier input says nothing about this one.
+        self._latest_input = latest_input
+        self._deferred_in_conversation = False
 
     async def _reply_when_idle(self) -> None:
         # The cap keeps an unrecognized server echo from turning into a loop of paid replies.
@@ -209,7 +214,7 @@ class OpenAIRealtimeSession:
                                  item={"type": "function_call_output", "call_id": response.id,
                                        "output": json.dumps(response.response, ensure_ascii=False)})
                 self._tools_pending.discard(response.id)
-            self._needs_reply()
+            self._needs_reply(responses[-1].id)
             await self._reply_when_idle()
 
     def _report_usage(self, response: dict) -> None:
@@ -243,7 +248,7 @@ class OpenAIRealtimeSession:
                 async with self._send_lock:
                     await self._send(type="response.cancel", response_id=self._active_response)
         elif kind in ("conversation.item.added", "conversation.item.created"):
-            if self._tool_reply and _is_deferred_input(event.get("item") or {}):
+            if self._tool_reply and _deferred_input(event.get("item") or {}) == self._latest_input:
                 self._deferred_in_conversation = True
         elif kind == "response.output_audio.delta" and event["response_id"] != self._interrupted_response:
             key = (event["item_id"], event["content_index"])
@@ -320,12 +325,14 @@ class OpenAIRealtimeSession:
                     break
 
 
-def _is_deferred_input(item: dict) -> bool:
-    """Tool output or text prompt this client added; caller audio items do not count."""
+def _deferred_input(item: dict) -> str | None:
+    """Which input this client added: the tool call id or TEXT_PROMPT. None for caller audio and other items."""
     if item.get("type") == "function_call_output":
-        return True
-    return (item.get("type") == "message" and item.get("role") == "user"
-            and any(part.get("type") == "input_text" for part in item.get("content") or []))
+        return item.get("call_id")
+    if (item.get("type") == "message" and item.get("role") == "user"
+            and any(part.get("type") == "input_text" for part in item.get("content") or [])):
+        return TEXT_PROMPT
+    return None
 
 
 def _tool_call(item: dict) -> ToolCallEvent:

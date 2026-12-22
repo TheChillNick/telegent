@@ -457,3 +457,35 @@ async def test_reply_requests_are_capped_when_the_input_echo_is_not_recognized()
         await _feed(live, {"type": "response.done", "response": {"id": f"resp_{index}",
                                                                  "status": "completed", "usage": usage}})
     assert sum(event["type"] == "response.create" for event in socket.sent) == MAX_REPLY_REQUESTS
+
+
+@pytest.mark.parametrize("first_echo", ["before the second tool finishes", "after the second tool finishes"])
+async def test_second_tool_output_is_answered_when_a_vad_turn_covers_only_the_first(first_echo):
+    from telegent.ai.openai_realtime import OpenAIRealtimeSession
+
+    usage = {"input_tokens": 1, "output_tokens": 2}
+    second_added = {**TOOL_OUTPUT_ADDED, "item": {**TOOL_OUTPUT_ADDED["item"], "call_id": "call_2"}}
+    socket = FakeSocket([])
+    live = OpenAIRealtimeSession(socket, FakeMeter())
+    live._tools_pending.update(("call_1", "call_2"))
+    await _feed(live, {"type": "input_audio_buffer.speech_started"})
+    await live.send_tool_response([ToolResponse("call_1", "check_task", {"output": 1})])
+    if first_echo.startswith("before"):
+        await _feed(live, TOOL_OUTPUT_ADDED)
+    await _feed(live, {"type": "input_audio_buffer.speech_stopped"})
+    await live.send_tool_response([ToolResponse("call_2", "check_task", {"output": 2})])
+    if first_echo.startswith("after"):
+        await _feed(live, TOOL_OUTPUT_ADDED)
+    socket.sent.clear()
+    # The VAD turn started with only the first output in the conversation.
+    await _feed(live, {"type": "response.created", "response": {"id": "resp_vad"}})
+    await _feed(live, second_added)
+    await _feed(live, {"type": "error", "error": {"code": "conversation_already_has_active_response"}})
+    await _feed(live, {"type": "response.done", "response": {"id": "resp_vad", "status": "completed",
+                                                             "usage": usage}})
+    assert socket.sent == [{"type": "response.create"}]
+    # That reply covers the second output: no third answer.
+    await _feed(live, {"type": "response.created", "response": {"id": "resp_tool"}})
+    await _feed(live, {"type": "response.done", "response": {"id": "resp_tool", "status": "completed",
+                                                             "usage": usage}})
+    assert socket.sent == [{"type": "response.create"}]
