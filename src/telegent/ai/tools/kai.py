@@ -12,6 +12,8 @@ from telegent.ai.tools.spec import ToolContext, ToolSpec
 
 DEFAULT_POLL_INTERVAL = 0.25
 DEFAULT_POLL_TIMEOUT = 6.0
+CREATE_TASK_TIMEOUT = 10.0
+CREATE_TASK_MARGIN = 0.25  # left to return the accepted id before the registry gives up on the tool
 
 
 class KaiTools:
@@ -34,16 +36,16 @@ class KaiTools:
         return {"Authorization": f"Bearer {self.token}"}
 
     async def _poll_task_request(
-        self, client: httpx.AsyncClient, req_id: str, ctx: ToolContext
+        self, client: httpx.AsyncClient, req_id: str, ctx: ToolContext, tool_deadline: float
     ) -> dict[str, Any]:
         deadline = time.monotonic() + self.poll_timeout
         encoded_id = quote(req_id, safe="")
         while True:
             try:
-                poll_resp = await client.get(
+                poll_resp = await asyncio.wait_for(client.get(
                     f"{self.base}/requests/{encoded_id}",
                     headers=self._headers(),
-                )
+                ), tool_deadline - time.monotonic())
                 if poll_resp.is_success:
                     poll_data = poll_resp.json()
                     status = poll_data.get("status")
@@ -69,6 +71,8 @@ class KaiTools:
                         }
             except httpx.HTTPError:
                 pass
+            except asyncio.TimeoutError:
+                return {"status": "pending", "task_id": req_id}
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return {"status": "pending", "task_id": req_id}
@@ -259,6 +263,7 @@ class KaiTools:
 
     def _make_create_task(self) -> ToolSpec:
         async def handler(ctx: ToolContext, args: dict[str, Any]) -> dict[str, Any]:
+            tool_deadline = time.monotonic() + CREATE_TASK_TIMEOUT - CREATE_TASK_MARGIN
             async with httpx.AsyncClient(
                 transport=self.transport, timeout=4.0, follow_redirects=False
             ) as client:
@@ -275,7 +280,7 @@ class KaiTools:
                 req_id = data.get("id")
                 if not isinstance(req_id, str) or not req_id:
                     return {"status": "pending", "task": data}
-                return await self._poll_task_request(client, req_id, ctx)
+                return await self._poll_task_request(client, req_id, ctx, tool_deadline)
 
         return ToolSpec(
             name="create_task",
@@ -289,7 +294,7 @@ class KaiTools:
                 "properties": {"title": {"type": "string"}},
                 "required": ["title"],
             },
-            timeout=10.0,
+            timeout=CREATE_TASK_TIMEOUT,
             behavior="NON_BLOCKING",
             scheduling="WHEN_IDLE",
             cancellable=False,

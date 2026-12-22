@@ -373,6 +373,42 @@ async def test_create_task_polls_until_queued_and_handles_timeout_and_failure():
     assert res_fail["status"] == "failed"
 
 
+def _slow_create_task(monkeypatch, *, post, poll, poll_timeout, final):
+    """create_task run through the registry with a 1 s tool limit and a backend that takes `post`/`poll` seconds."""
+    from telegent.ai.tools import kai
+    from telegent.ai.tools.registry import ToolRegistry
+    from telegent.ai.tools.spec import ToolRequest
+
+    monkeypatch.setattr(kai, "CREATE_TASK_TIMEOUT", 1.0)
+
+    async def transport(request):
+        if request.method == "POST":
+            await asyncio.sleep(post)
+            return httpx.Response(202, json={"id": "req-5", "status": "pending"})
+        await asyncio.sleep(poll)
+        return httpx.Response(200, json={"id": "req-5", **final})
+
+    tools = KaiTools("https://kai.invalid/api", "fake", transport=httpx.MockTransport(transport),
+                     poll_interval=0.01, poll_timeout=poll_timeout)
+    registry = ToolRegistry()
+    for spec in tools.specs():
+        registry.register(spec)
+    return registry.execute(ToolContext(1, 2), ToolRequest("1", "create_task", {"title": "Slow backend"}))
+
+
+@pytest.mark.parametrize("post", [0.35, 0.8], ids=["second poll overruns", "slow creation leaves no time to poll"])
+async def test_create_task_keeps_the_accepted_id_when_a_poll_would_overrun_the_tool_limit(monkeypatch, post):
+    """The backend accepted the request, so it must not come back as a timeout error that invites a second try."""
+    result = await _slow_create_task(monkeypatch, post=post, poll=0.35, poll_timeout=0.6, final={"status": "pending"})
+    assert result.response == {"output": {"status": "pending", "task_id": "req-5"}}
+
+
+async def test_create_task_poll_in_flight_at_the_poll_deadline_still_returns_the_identifier(monkeypatch):
+    result = await _slow_create_task(monkeypatch, post=0, poll=0.3, poll_timeout=0.1,
+                                     final={"status": "queued", "identifier": "TASK-5"})
+    assert result.response["output"]["identifier"] == "TASK-5"
+
+
 async def test_check_task_verified_unverified_and_404():
     """E5: check_task calls GET /api/task/{identifier} and handles 404 as unverified."""
     def transport(request):
