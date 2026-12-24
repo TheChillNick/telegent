@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections import deque
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from enum import Enum
@@ -39,6 +40,7 @@ GREETING_TIMEOUT_SEC = 2.0
 OUTBOUND_PREFILL_FRAMES = 6  # 6 * 10 ms = 60 ms
 EVENT_AI_QUIET_SEC = 1.5
 EVENT_POLL_INTERVAL = 0.2
+UNCLAIMED_EVENTS_MAX = 64  # task events kept until this call learns which task numbers are its own
 
 # Pengakhiran panggilan: tunggu audio jawaban benar-benar habis sebelum menutup.
 HANGUP_QUIET_SEC = 0.5
@@ -122,6 +124,7 @@ class CallSession:
         self._tool_tasks: dict[str, asyncio.Task] = {}
         self._tool_names: dict[str, str] = {}
         self._call_task_ids: set[str] = set()
+        self._unclaimed_events: deque[tuple[str, str]] = deque(maxlen=UNCLAIMED_EVENTS_MAX)
         self._pending_events: asyncio.Queue[str] = asyncio.Queue(maxsize=32)
         self._live: Optional[LiveVoiceSession] = None
         self._live_task: Optional[asyncio.Task] = None
@@ -236,7 +239,7 @@ class CallSession:
                     self._tasks.append(asyncio.create_task(read_events(
                         self._settings.kai_events_file,
                         self._enqueue_kai_event,
-                        accept=self._is_call_event,
+                        accept=self._claim_event,
                         formatter=format_kai_task_event,
                     )))
                     self._tasks.append(asyncio.create_task(self._event_injector_worker()))
@@ -535,8 +538,13 @@ class CallSession:
     def track_task(self, identifier: str) -> None:
         """Record a Paperclip task identifier created in this call (for E6 event filtering)."""
         cleaned = identifier.strip().upper()
-        if cleaned:
-            self._call_task_ids.add(cleaned)
+        if not cleaned or cleaned in self._call_task_ids:
+            return
+        self._call_task_ids.add(cleaned)
+        # A fast task can report before the backend returns its number.
+        for ident, message in self._unclaimed_events:
+            if ident == cleaned:
+                self._queue_kai_event(message)
 
     def _run_in_background(self, work: Coroutine[Any, Any, None]) -> None:
         if self._closing:
@@ -676,7 +684,19 @@ class CallSession:
             return True
         return False
 
+    def _claim_event(self, event: dict[str, Any]) -> bool:
+        """Accept this call's events; keep the rest for a while in case `track_task` claims them later."""
+        if self._is_call_event(event):
+            return True
+        raw_ident = event.get("issue") or event.get("identifier")
+        if isinstance(raw_ident, str) and raw_ident.strip():
+            self._unclaimed_events.append((raw_ident.strip().upper(), format_kai_task_event(event)))
+        return False
+
     async def _enqueue_kai_event(self, text: str) -> None:
+        self._queue_kai_event(text)
+
+    def _queue_kai_event(self, text: str) -> None:
         if self._pending_events.full():
             try:
                 self._pending_events.get_nowait()
