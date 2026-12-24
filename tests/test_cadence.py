@@ -68,3 +68,17 @@ async def test_median_interval_mendekati_10ms():
     assert gaps
     median = statistics.median(gaps)
     assert 0.005 < median < 0.018, f"median interval {median:.4f}s tidak wajar"
+
+
+async def test_memutar_audio_prefill_6():
+    """C3: playback starts smoothly with prefill_frames=6 (60 ms)."""
+    sink = FakeSink()
+    source: asyncio.Queue = asyncio.Queue(maxsize=100)
+    payload = [i.to_bytes(2, "little") * 480 for i in range(1, 16)]
+    for frame in payload:
+        source.put_nowait(frame)
+
+    await _run(sink, source, duration=0.35, prefill=6)
+
+    sent_audio = [frame for frame in sink.frames if frame != SILENCE]
+    assert sent_audio == payload

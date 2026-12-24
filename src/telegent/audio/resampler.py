@@ -29,6 +29,13 @@ def pcm48k_to_pcm16k(pcm_data: bytes) -> bytes:
     return downsampled.tobytes()
 
 
+def pcm48k_to_pcm24k(pcm_data: bytes) -> bytes:
+    """Downsample PCM16 by two with a low-pass average of adjacent samples."""
+    samples = np.frombuffer(pcm_data, dtype=np.int16)
+    samples = samples[:len(samples) // 2 * 2].astype(np.int32)
+    return ((samples[::2] + samples[1::2]) // 2).astype(np.int16).tobytes()
+
+
 def pcm24k_to_pcm48k(pcm_data: bytes) -> bytes:
     """
     Konversi audio PCM 16-bit mono 24 kHz ke 48 kHz.

@@ -20,7 +20,7 @@ class AudioSink(Protocol):
 class LiveVoiceSession(Protocol):
     """Sesi AI dua arah (mis. Gemini Live)."""
 
-    async def send_audio(self, pcm16k: bytes) -> None:
+    async def send_audio(self, pcm: bytes, /) -> None:
         ...
 
     async def send_greeting(self, prompt: str) -> None:

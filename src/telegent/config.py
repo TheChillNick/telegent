@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -50,13 +51,19 @@ class Settings(BaseSettings):
 
     # --- Gemini Live ---
     gemini_model: str = DEFAULT_GEMINI_MODEL
+    gemini_voice: str = ""
+    vad_silence_ms: int = Field(default=500, ge=100, le=5000)
     system_instruction: str = DEFAULT_SYSTEM_INSTRUCTION
     greeting_prompt: str = DEFAULT_GREETING_PROMPT
+    voice_engine: Literal["gemini", "openai", "alternate"] = "gemini"
+    openai_realtime_model: Literal["gpt-realtime-2.1-mini", "gpt-realtime-2.1"] = "gpt-realtime-2.1-mini"
+    openai_voice: str = "cedar"
 
     persona: str = "default"
     kai_api_base: str = ""
     kai_api_token: str = ""
     kai_events_file: str = ""
+    kai_memory_file: str = ""
     kai_outbox_dir: str = ""
     kai_call_user_id: int = Field(default=0, ge=0)
     kai_call_max_per_hour: int = Field(default=4, ge=1)
@@ -85,7 +92,7 @@ class Settings(BaseSettings):
             if "system_instruction" not in self.model_fields_set:
                 self.system_instruction = Path(__file__).with_name("ai").joinpath("kai.txt").read_text(encoding="utf-8")
             if "greeting_prompt" not in self.model_fields_set:
-                self.greeting_prompt = "Pozdrav krátce česky jako Kai a nabídni pomoc."
+                self.greeting_prompt = "Řekni jen: Kai, poslouchám."
         return self
 
     # --- Kebijakan akses & beban ---

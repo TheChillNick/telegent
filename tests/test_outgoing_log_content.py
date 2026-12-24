@@ -61,7 +61,7 @@ async def test_answered_call_content(monkeypatch, caplog):
     await session._send_prompt('x') if hasattr(session, '_send_prompt') else None
     await session.on_hangup()
     text = caplog.text
-    assert 'Kesalahan penerima Gemini: RuntimeError' in text and 'Gagal mengirim sapaan awal: ValueError' in text
+    assert 'Kesalahan penerima sesi suara: RuntimeError' in text and 'Gagal mengirim sapaan awal: ValueError' in text
     assert not leaks(caplog), leaks(caplog)
 
 

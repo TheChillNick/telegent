@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 
 from telegent.ai.tools.spec import ToolContext, ToolSpec
 
-DEFAULT_TIMEZONE = "Asia/Jakarta"
+DEFAULT_TIMEZONE = "Europe/Prague"
 
 
 async def _get_current_datetime(ctx: ToolContext, args: dict) -> dict:
@@ -30,14 +30,14 @@ def make_datetime_tool() -> ToolSpec:
         name="get_current_datetime",
         description=(
             "Mengambil tanggal dan waktu saat ini. Gunakan saat penelpon menanyakan "
-            "hari, tanggal, atau jam. Opsional tentukan zona waktu IANA (mis. Asia/Jakarta)."
+            "hari, tanggal, atau jam. Opsional tentukan zona waktu IANA (default Europe/Prague)."
         ),
         parameters_json_schema={
             "type": "object",
             "properties": {
                 "timezone": {
                     "type": "string",
-                    "description": "Nama zona waktu IANA, contoh: Asia/Jakarta",
+                    "description": "Nama zona waktu IANA, contoh: Europe/Prague",
                 }
             },
         },

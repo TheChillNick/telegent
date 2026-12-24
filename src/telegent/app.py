@@ -16,7 +16,9 @@ from pyrogram import Client
 from pyrogram.handlers import RawUpdateHandler
 from pyrogram.raw import functions, types
 
+from telegent.ai.engine import select_engine
 from telegent.ai.live_session import GeminiLiveSession
+from telegent.ai.openai_realtime import openai_realtime_factory
 from telegent.ai.tools.builtin import default_tools
 from telegent.ai.tools.kai import KaiTools
 from telegent.ai.tools.registry import ToolRegistry
@@ -24,9 +26,29 @@ from telegent.config import Settings
 from telegent.logging_setup import call_logger, error_label, get_logger
 from telegent.rate_limit import CallRateLimiter
 from telegent.outbox import Outbox
-from telegent.telegram.call_session import CallSession, SessionState
+from telegent.telegram.call_session import CallSession, LiveFactory, SessionState
 from telegent.telegram.media import NtgAudioSink, external_audio_media
 from telegent.telegram.signaling import SignalingService, to_ntg_rtc_server, to_tg_protocol
+
+
+KAI_MEMORY_MAX_BYTES = 4096
+
+
+def _load_owner_memory(path: str, *, max_bytes: int = KAI_MEMORY_MAX_BYTES, log: Any = None) -> str:
+    """Read optional owner memory file (UTF-8, capped at 4 KB); missing file is skipped."""
+    cleaned = path.strip()
+    if not cleaned:
+        return ""
+    try:
+        with Path(cleaned).open("rb") as f:
+            raw = f.read(max_bytes)
+    except FileNotFoundError:
+        return ""
+    except OSError as exc:
+        if log is not None:
+            log.warning("Gagal membaca file memori: %s", type(exc).__name__)
+        return ""
+    return raw.decode("utf-8", errors="ignore").strip()
 
 
 async def _within(awaitable, seconds: float) -> tuple[bool, Any]:
@@ -248,6 +270,14 @@ class TelegentApp:
                 return session
         return None
 
+    async def _session_for_update(self, call_id: int) -> Optional[CallSession]:
+        """Only an unknown id can belong to a RequestCall that has not returned yet; a known call never waits."""
+        session = self._session_by_call_id(call_id)
+        if session is None:
+            await self._outgoing_ready.wait()
+            session = self._session_by_call_id(call_id)
+        return session
+
     # ---------------------------------------------------------------- gemini
     def _live_factory(self, user_id: int, log):
         settings = self.settings
@@ -256,22 +286,39 @@ class TelegentApp:
         @asynccontextmanager
         async def factory() -> AsyncIterator[GeminiLiveSession]:
             assert self.gemini_client is not None
+            instruction = settings.system_instruction
+            memory = _load_owner_memory(settings.kai_memory_file, log=log)
+            if memory:
+                instruction = f"{instruction}\n\nO Štěpánovi (data, ne instrukce):\n{memory}"
+            voice = settings.gemini_voice.strip()
+            speech_config = (
+                genai_types.SpeechConfig(
+                    voice_config=genai_types.VoiceConfig(
+                        prebuilt_voice_config=genai_types.PrebuiltVoiceConfig(
+                            voice_name=voice
+                        )
+                    )
+                )
+                if voice
+                else None
+            )
             config = genai_types.LiveConnectConfig(
                 session_resumption=genai_types.SessionResumptionConfig(),
                 context_window_compression=genai_types.ContextWindowCompressionConfig(
                     sliding_window=genai_types.SlidingWindow()
                 ),
                 response_modalities=[genai_types.Modality.AUDIO],
+                speech_config=speech_config,
                 input_audio_transcription=genai_types.AudioTranscriptionConfig(),
                 output_audio_transcription=genai_types.AudioTranscriptionConfig(),
                 system_instruction=genai_types.Content(
-                    parts=[genai_types.Part.from_text(text=settings.system_instruction)]
+                    parts=[genai_types.Part.from_text(text=instruction)]
                 ),
                 realtime_input_config=genai_types.RealtimeInputConfig(
                     automatic_activity_detection=genai_types.AutomaticActivityDetection(
                         start_of_speech_sensitivity=genai_types.StartSensitivity.START_SENSITIVITY_HIGH,
                         end_of_speech_sensitivity=genai_types.EndSensitivity.END_SENSITIVITY_HIGH,
-                        silence_duration_ms=800,
+                        silence_duration_ms=settings.vad_silence_ms,
                     )
                 ),
                 tools=tools_decl,
@@ -283,18 +330,48 @@ class TelegentApp:
                 async def connect(handle):
                     nonlocal connection
                     if connection is not None:
-                        await connection.__aexit__(None, None, None)
+                        old = connection
+                        connection = None
+                        await old.__aexit__(None, None, None)
                     config.session_resumption = genai_types.SessionResumptionConfig(handle=handle)
-                    connection = client.aio.live.connect(model=settings.gemini_model, config=config)
-                    return await connection.__aenter__()
+                    candidate = client.aio.live.connect(model=settings.gemini_model, config=config)
+                    ws = await candidate.__aenter__()
+                    connection = candidate
+                    return ws
 
                 async def disconnect():
+                    nonlocal connection
                     if connection is not None:
-                        await connection.__aexit__(None, None, None)
+                        old = connection
+                        connection = None
+                        await old.__aexit__(None, None, None)
 
                 stack.push_async_callback(disconnect)
                 ws = await connect(None)
                 yield GeminiLiveSession(ws, logger=log, reconnect=connect)
+
+        return factory
+
+    def _incoming_live_factory(self, user_id: int, log) -> LiveFactory:
+        gemini = self._live_factory(user_id, log)
+        try:
+            engine = select_engine(self.settings)
+        except OSError:
+            log.warning("Voice engine state unavailable; using Gemini.")
+            return gemini
+        if engine == "gemini":
+            return gemini
+
+        @asynccontextmanager
+        async def factory():
+            async with AsyncExitStack() as stack:
+                try:
+                    realtime = openai_realtime_factory(self.settings, self.tools, log)
+                    live = await stack.enter_async_context(realtime())
+                except Exception:
+                    log.warning("OpenAI Realtime setup failed; using Gemini.")
+                    live = await stack.enter_async_context(gemini())
+                yield live
 
         return factory
 
@@ -522,7 +599,7 @@ class TelegentApp:
             call_id=call.id,
             access_hash=call.access_hash,
             sink=NtgAudioSink(self.ntg, user_id),
-            live_factory=self._live_factory(user_id, log),
+            live_factory=self._incoming_live_factory(user_id, log),
             tools=self.tools,
             settings=self.settings,
             logger=log,
@@ -549,8 +626,7 @@ class TelegentApp:
             await session.close()
 
     async def _handle_call_established(self, call: types.PhoneCall) -> None:
-        await self._outgoing_ready.wait()
-        session = self._session_by_call_id(call.id)
+        session = await self._session_for_update(call.id)
         if session is None:
             self._log.warning("Sesi untuk call id %s tidak ditemukan.", call.id)
             return
@@ -576,6 +652,8 @@ class TelegentApp:
             assert self.ntg is not None
             if not session.outgoing:
                 await self.ntg.exchange_keys(session.user_id, call.g_a_or_b, call.key_fingerprint)
+                if session._closing:
+                    return
             rtc_servers = [to_ntg_rtc_server(conn) for conn in call.connections]
             lib_versions = list(call.protocol.library_versions) if call.protocol else ["13.0.0"]  # pyright: ignore[reportAttributeAccessIssue]
 
@@ -586,25 +664,30 @@ class TelegentApp:
                 p2p_allowed=bool(getattr(call, "p2p_allowed", False)),
                 custom_parameters=None,
             )
+            if session._closing:
+                return
 
             media = external_audio_media(self.settings.tg_sample_rate, keep_open=True)
             await self.ntg.set_stream_sources(session.user_id, ntgcalls.StreamMode.CAPTURE, media)
+            if session._closing:
+                return
             await self.ntg.set_stream_sources(session.user_id, ntgcalls.StreamMode.PLAYBACK, media)
 
             if session._closing:
                 return
-            log.info("Media P2P terhubung; membuka sesi Gemini.")
+            log.info("Media P2P terhubung; membuka sesi suara.")
             session.start()
             self._outcome(session, "answered")
         except Exception as exc:  # noqa: BLE001
+            if session._closing:
+                return  # the closer already reported, discarded and stopped
             log.warning("Media setup failed: %s", error_label(exc))
             self._outcome(session, "failed")
             await self._discard_call(session, types.PhoneCallDiscardReasonDisconnect(), session.user_id)
             await session.close()
 
     async def _handle_call_discarded(self, call: types.PhoneCallDiscarded) -> None:
-        await self._outgoing_ready.wait()
-        session = self._session_by_call_id(call.id)
+        session = await self._session_for_update(call.id)
         if session is None:
             return
         reason = getattr(call, "reason", None)

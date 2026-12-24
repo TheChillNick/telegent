@@ -142,8 +142,8 @@ async def test_r03_outgoing_session_never_logs_planted_text(settings, caplog):
     caplog.set_level(logging.DEBUG)
     live = await scenario(settings, outgoing=True)
     text = caplog.text
-    for line in ('Gagal mengirim sapaan awal: ValueError', 'Gagal mengirim audio ke Gemini: RuntimeError',
-                 'Kesalahan penerima Gemini: RuntimeError', "Menjalankan tool 'probe_tool'.",
+    for line in ('Gagal mengirim sapaan awal: ValueError', 'Gagal mengirim audio ke sesi suara: RuntimeError',
+                 'Kesalahan penerima sesi suara: RuntimeError', "Menjalankan tool 'probe_tool'.",
                  "Menjalankan tool '<unknown>'.", "Tool 'probe_tool' selesai.",
                  "Gagal mengirim hasil tool '<unknown>': RuntimeError", 'Gagal mengirim prompt: RuntimeError',
                  'Gagal mengakhiri panggilan: RuntimeError', 'Gagal menghentikan media: RuntimeError',

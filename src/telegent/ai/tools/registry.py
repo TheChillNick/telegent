@@ -46,6 +46,13 @@ class ToolRegistry:
             )
         return [genai_types.Tool(function_declarations=declarations)]
 
+    def realtime_declarations(self) -> list[dict[str, Any]]:
+        return [
+            {"type": "function", "name": spec.name, "description": spec.description,
+             "parameters": spec.parameters_json_schema}
+            for spec in self._specs.values()
+        ]
+
     async def execute(self, ctx: ToolContext, request: ToolRequest) -> ToolResponse:
         """Jalankan tool; selalu mengembalikan ToolResponse (error tidak dilempar)."""
         spec = self._specs.get(request.name)
@@ -53,19 +60,27 @@ class ToolRegistry:
             return ToolResponse(
                 request.id, request.name, {"error": f"Tool '{request.name}' tidak dikenal"}
             )
+        if not spec.cancellable and ctx.may_write is not None and not ctx.may_write():
+            return ToolResponse(
+                request.id,
+                request.name,
+                {"error": "Not yet: the callee has not spoken."},
+                spec.scheduling,
+            )
         try:
             result = await asyncio.wait_for(
                 self._invoke(spec, ctx, request.args), timeout=spec.timeout
             )
-            return ToolResponse(request.id, request.name, {"output": result})
+            return ToolResponse(request.id, request.name, {"output": result}, spec.scheduling)
         except asyncio.TimeoutError:
             return ToolResponse(
                 request.id,
                 request.name,
                 {"error": f"Tool '{request.name}' timeout setelah {spec.timeout}s"},
+                spec.scheduling,
             )
         except Exception as exc:  # noqa: BLE001 - error tool tidak boleh mematikan sesi
-            return ToolResponse(request.id, request.name, {"error": str(exc)})
+            return ToolResponse(request.id, request.name, {"error": str(exc)}, spec.scheduling)
 
     async def _invoke(
         self, spec: ToolSpec, ctx: ToolContext, args: dict[str, Any]
