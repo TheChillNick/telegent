@@ -559,14 +559,15 @@ class CallSession:
         self._tool_tasks[event.id] = task
 
     async def _run_tool(self, request: ToolRequest) -> None:
-        if self.outgoing:
+        private = request.name in {"plan_call", "planned_calls"}
+        if self.outgoing or private:
             self._log.info("Menjalankan tool '%s'.", self._tool_name(request.name))
         else:
             self._log.info("Menjalankan tool '%s' args=%s", request.name, request.args)
         ctx = ToolContext(
             user_id=self.user_id,
             call_id=self.call_id,
-            logger=self._tool_log,
+            logger=None if private else self._tool_log,
             hangup=self.schedule_hangup,
             track_task=self.track_task,
             background=self._run_in_background,
@@ -581,14 +582,17 @@ class CallSession:
         if self._live is not None:
             try:
                 await self._live.send_tool_response([result])
-                if self.outgoing:
+                if self.outgoing or private:
                     self._log.info("Tool '%s' selesai.", self._tool_name(request.name))
                 else:
                     self._log.info("Tool '%s' selesai: %s", request.name, result.response)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
-                self._log.warning("Gagal mengirim hasil tool '%s': %s", self._tool_name(request.name), self._reason(exc))
+                if private:
+                    self._log.warning("Gagal mengirim hasil tool '%s'.", request.name)
+                else:
+                    self._log.warning("Gagal mengirim hasil tool '%s': %s", self._tool_name(request.name), self._reason(exc))
 
     def _tool_name(self, name: str) -> str:
         # Gemini chooses the name; log it only when it is a registered tool.
@@ -598,6 +602,9 @@ class CallSession:
         tool_name = self._tool_names.get(tool_id)
         spec = self._tools.specs.get(tool_name) if tool_name else None
         if spec is not None and not spec.cancellable:
+            if tool_name == "plan_call":
+                self._log.info("Mengabaikan pembatalan untuk write tool '%s'.", tool_name)
+                return
             self._log.info(
                 "Mengabaikan pembatalan untuk write tool '%s' (id=%s) yang sudah berjalan.",
                 tool_name,
