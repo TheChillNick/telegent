@@ -35,7 +35,8 @@ Use HTTPS for remote backends. No backend is contacted during startup.
 Only the owner can receive these one-off calls. Check the current date and time first.
 For a quiet-hours refusal, ask once and retry the same time within ten minutes only after
 an explicit yes. Read the returned sentence even if a cancellation is too late. A handed-over
-call may ring after hang-up. Both writes use the N12 speech gate. Listing is read-only.
+call may be the current call or one that already rang. If it has yet to ring, it can do so
+after hang-up within 15 minutes of the planned time. Both writes use the N12 speech gate. Listing is read-only.
 Tool logs for planning and listing omit inputs and results in both call directions.
 Incoming speech transcripts follow the existing logging policy.
 
