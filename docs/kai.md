@@ -28,6 +28,16 @@ Use HTTPS for remote backends. No backend is contacted during startup.
 | `request_confirm` | POST | `question`, `user_id`, `call_id` JSON | 200 JSON pending confirmation ID |
 | `open_decisions` | GET | `user_id`, `call_id` query parameters | 200 JSON `{"decisions": [...]}` (`decision_id`, `say`, `options`, `needs_tap`, `awaiting_tap`) |
 | `answer_decision` | POST | `decision_id`, `option` (1-based) or `words`, `user_id`, `call_id` JSON | 202 JSON `{"id", "status": "pending"}`; a write tool, so the N12 gate applies |
+| `plan_call` | POST | `at` (Prague local time, YYYY-MM-DDTHH:MM), `about`, optional `quiet_ok`, `user_id`, `call_id` | 200 with `ok`, `say` and either `id` and `at` or `reason` |
+| `planned_calls` | GET | `user_id`, `call_id` query parameters | 200 with pending `calls` and optional recent `handed_over` entries, each with `id`, `at`, `about` |
+| `cancel_call` | POST | `id` from the listing, `user_id`, `call_id` | 200 with `ok`, `say` and a refusal `reason` when applicable |
+
+Only the owner can receive these one-off calls. Check the current date and time first.
+For a quiet-hours refusal, ask once and retry the same time within ten minutes only after
+an explicit yes. Read the returned sentence even if a cancellation is too late. A handed-over
+call may ring after hang-up. Both writes use the N12 speech gate. Listing is read-only.
+Tool logs for planning and listing omit inputs and results in both call directions.
+Incoming speech transcripts follow the existing logging policy.
 
 The task endpoint must enqueue work and return immediately, never wait for task
 execution. Kai returns `on it` on acceptance; completion arrives through events.

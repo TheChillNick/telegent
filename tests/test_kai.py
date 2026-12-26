@@ -869,3 +869,39 @@ async def test_plan_and_cancel_are_gated_by_n12():
     for request in writes:
         assert (await reg.execute(ctx, request)).response == {"output": {"ok": True}}
     assert seen == ["/api/planned_calls", "/api/plan_call", "/api/cancel_call"]
+
+
+@pytest.mark.parametrize("outgoing", [False, True])
+async def test_planned_call_tool_logs_omit_content(outgoing, caplog):
+    from telegent.ai.tools.registry import ToolRegistry
+    from telegent.ai.tools.spec import ToolRequest
+
+    def handler(request):
+        return httpx.Response(200, json={"calls": [{"about": "private result"}]})
+
+    reg = ToolRegistry()
+    for spec in _mock_specs(handler).values():
+        reg.register(spec)
+    live = FakeLiveSession()
+    session = make_session(settings=settings(), live=live, tools=reg)
+    session.outgoing = outgoing
+    session._callee_spoke = True
+    session._live = live
+    caplog.set_level(logging.INFO, logger="test")
+    plan = ToolRequest("private id", "plan_call", {"at": "2027-01-02T17:00", "about": "private input"})
+    session._tool_names[plan.id] = plan.name
+    session._cancel_tool(plan.id)
+    await session._run_tool(plan)
+    await session._run_tool(ToolRequest("2", "planned_calls", {}))
+    assert len(live.tool_responses) == 2
+    for response in live.tool_responses:
+        assert response.response["output"]["calls"][0]["about"] == "private result"
+
+    async def fail(responses):
+        raise RuntimeError("private response error")
+
+    live.send_tool_response = fail
+    await session._run_tool(plan)
+    assert "plan_call" in caplog.text and "planned_calls" in caplog.text
+    assert "private" not in caplog.text
+    assert "2027-01-02" not in caplog.text
