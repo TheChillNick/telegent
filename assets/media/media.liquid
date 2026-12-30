@@ -1,0 +1,42 @@
+{% comment %}
+  media_base is the public asset folder without its final slash. Default is .
+  media_language accepts en (default) or cs. media_kind accepts poster (default), loop or fluid.
+{% endcomment %}
+{% assign repo_media_base = media_base | default: '.' | replace: ' ', '%20' | replace: ',', '%2C' | escape %}
+{% assign repo_media_kind = media_kind | default: 'poster' %}
+{% assign repo_media_lang = media_language | default: 'en' %}
+{% if repo_media_lang == 'cs' %}
+  {% capture repo_media_caption %}S hlasovým asistentem na Telegramu můžete v reálném čase mluvit indonésky.{% endcapture %}
+  {% capture repo_media_alt %}Růžové telefonní sluchátko se pohupuje na kroucené šňůře. V bublinách po obou stranách pulzují zvukové vlny.{% endcapture %}
+  {% assign repo_media_fluid = 'Přes plochu plynou jemné barevné vlny.' %}
+  {% assign repo_media_link = 'Otevřít video (MP4)' %}
+{% else %}
+  {% assign repo_media_lang = 'en' %}
+  {% capture repo_media_caption %}Have a live voice conversation in Indonesian with an assistant on Telegram.{% endcapture %}
+  {% capture repo_media_alt %}A pink telephone receiver bobs on a coiled cord between two speech bubbles filled with pulsing sound waves.{% endcapture %}
+  {% assign repo_media_fluid = 'Soft bands of color flow across the canvas.' %}
+  {% assign repo_media_link = 'Open video (MP4)' %}
+{% endif %}
+<figure lang="{{ repo_media_lang }}" data-repository="telegent" style="margin:0">
+  {% if repo_media_kind == 'loop' %}
+    <video controls loop muted playsinline preload="none" width="1280" height="720" style="display:block;width:100%;height:auto"
+           poster="{{ repo_media_base }}/poster.png" aria-label="{{ repo_media_alt }}">
+      <source src="{{ repo_media_base }}/loop.mp4" type="video/mp4">
+      <a href="{{ repo_media_base }}/loop.mp4">{{ repo_media_link }}</a>
+    </video>
+  {% elsif repo_media_kind == 'fluid' %}
+    <details open>
+      <summary>{% if repo_media_lang == 'cs' %}Zobrazit nebo skrýt pozadí{% else %}Show or hide the background{% endif %}</summary>
+    <picture>
+      <source media="(prefers-reduced-motion: no-preference)" type="image/svg+xml"
+              srcset="{{ repo_media_base }}/fluid.svg">
+      <img src="{{ repo_media_base }}/fluid-still.svg" alt="{{ repo_media_fluid }}"
+           width="1280" height="720" loading="lazy" style="display:block;width:100%;height:auto">
+    </picture>
+    </details>
+  {% else %}
+    <img src="{{ repo_media_base }}/poster.png" alt="{{ repo_media_alt }}"
+         width="1920" height="1080" loading="lazy" style="display:block;width:100%;height:auto">
+  {% endif %}
+  <figcaption><strong>Telegent</strong> {{ repo_media_caption }}</figcaption>
+</figure>
