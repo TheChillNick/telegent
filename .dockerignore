@@ -10,6 +10,7 @@ __pycache__/
 *.pyc
 .env
 docs/
+assets/media/
 scripts/
 tests/
 .pytest_cache/
